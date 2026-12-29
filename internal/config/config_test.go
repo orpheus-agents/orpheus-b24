@@ -130,3 +130,56 @@ func TestInvalidWorkflows(t *testing.T) {
 		})
 	}
 }
+
+func TestDownloadSettings(t *testing.T) {
+	raw, err := os.ReadFile("../../workflows/assistant.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := string(raw)
+	with := strings.Replace(base, "services: []", "services: []\nfiles:\n  service: bitrix24", 1)
+	a, err := parse(raw)
+	if err != nil || a.BeforeRun != "" {
+		t.Fatal("text-only requires no hook", err)
+	}
+	b, err := parse([]byte(with))
+	if err != nil || b.BeforeRun == "" || a.Version == b.Version {
+		t.Fatal("missing hook or revision", err)
+	}
+	for _, change := range []string{"services: [bitrix24]", "hook_timeout_seconds: 0", "files: {max_files: 0}"} {
+		if _, err := parse([]byte(strings.Replace(with, "services: []", change, 1))); err == nil {
+			t.Fatal(change)
+		}
+	}
+	disabled, err := parse([]byte(strings.Replace(base, "services: []", "files: {max_files: 3}", 1)))
+	if err != nil || a.Version != disabled.Version {
+		t.Fatal("disabled file limit invalidated session", err)
+	}
+}
+
+func TestFileServiceIsPrivateAcrossWorkflows(t *testing.T) {
+	raw, err := os.ReadFile("../../workflows/assistant.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := strings.Replace(string(raw), "services: []", "files:\n  service: portal", 1)
+	other := strings.Replace(string(raw), "id: assistant", "id: support", 1)
+	for _, name := range []string{"a.md", "z.md"} {
+		dir := t.TempDir()
+		write := func(path, contents string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(dir, path), []byte(contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write(name, file)
+		write("b.md", strings.Replace(other, "services: []", "services: [portal]", 1))
+		if _, err := Load(dir); err == nil || !strings.Contains(err.Error(), "file service") {
+			t.Fatal("agent may receive hook credentials", err)
+		}
+		write("b.md", strings.Replace(other, "services: []", "services: [search]\nfiles:\n  service: portal", 1))
+		if _, err := Load(dir); err != nil {
+			t.Fatal("sharing the preparation service must be allowed", err)
+		}
+	}
+}

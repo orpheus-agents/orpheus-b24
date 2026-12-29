@@ -13,6 +13,7 @@ import (
 	"github.com/orpheus-agents/orpheus-b24/internal/config"
 	"github.com/orpheus-agents/orpheus-b24/internal/localize"
 	"github.com/orpheus-agents/orpheus-b24/internal/orpheus"
+	"github.com/orpheus-agents/orpheus-b24/internal/sandbox"
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
@@ -244,12 +245,15 @@ func (s *state) reusable(w *config.Workflow) bool {
 func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalog) (*submission, string) {
 	req := s.Queue[0]
 	m := req.Input
-	if len(m.Files) > 0 {
+	if len(m.Files) > 0 && w.BeforeRun == "" {
 		return nil, lang.Text("files_disabled")
+	}
+	if len(m.Files) > w.Files.MaxCount {
+		return nil, lang.Format("files_limit", localize.Data{Limit: int64(w.Files.MaxCount)})
 	}
 	reusable := s.reusable(w)
 	if s.active() {
-		if !reusable || s.Status != api.RunStatusRunning || s.Stopped {
+		if !reusable || s.Status != api.RunStatusRunning || s.Stopped || len(m.Files) > 0 {
 			return nil, ""
 		}
 	} else if !reusable {
@@ -261,17 +265,30 @@ func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalo
 		ExternalKey: fmt.Sprintf("%s/%d/%s/%d", portal, w.Bot.ID, s.key(), s.Generation),
 	}
 	key := op.Key.String()
-	messages := s.messages(m, key, "")
+	manifest := fileManifest(w, portal, key, m)
+	messages := s.messages(m, key, manifest.Path())
 	var body any
 	if s.active() {
 		body = api.SendMessage{Messages: messages}
 	} else {
+		var env *map[string]string
+		if w.BeforeRun != "" {
+			data, err := json.Marshal(manifest)
+			if err != nil {
+				return nil, lang.Text("files_failed")
+			}
+			env = &map[string]string{"B24_INPUT_MANIFEST": string(data)}
+		}
+		var services *[]string
+		if len(manifest.Files) > 0 {
+			services = &[]string{w.Files.Service}
+		}
 		if s.Session != uuid.Nil {
-			body = api.CreateRun{Messages: messages, InputFingerprint: &key}
+			body = api.CreateRun{Messages: messages, InputFingerprint: &key, Env: env, Services: services}
 		} else {
 			body = api.CreateSession{
 				Namespace: &op.Namespace, ExternalKey: &op.ExternalKey, AllowMultipleRuns: new(true),
-				InputFingerprint: &key, Messages: messages,
+				InputFingerprint: &key, Messages: messages, Env: env, Services: services,
 				Configuration: sessionConfig(w),
 			}
 		}
@@ -292,11 +309,30 @@ func sessionConfig(w *config.Workflow) api.ConfigurationInput {
 	if len(w.Services) > 0 {
 		box.Services = &w.Services
 	}
+	var hooks *api.HooksInput
+	if w.BeforeRun != "" {
+		hooks = &api.HooksInput{BeforeRun: &w.BeforeRun, TimeoutSeconds: &w.HookTimeout}
+	}
 	return api.ConfigurationInput{
 		Agent:   api.AgentInput{Profile: w.Profile, Instructions: &w.Instructions},
 		Sandbox: box,
+		Hooks:   hooks,
 		Limits:  &api.LimitsInput{RunTimeoutSeconds: &w.Timeout, MaxSessionTokens: &w.MaxTokens},
 	}
+}
+
+func fileManifest(w *config.Workflow, portal, key string, m bitrix24.Input) sandbox.Manifest {
+	if w.BeforeRun == "" {
+		return sandbox.Manifest{}
+	}
+	manifest := sandbox.Manifest{
+		Portal: portal, Bot: w.Bot.ID, Batch: key, MaxFile: w.Files.MaxFile, MaxBatch: w.Files.MaxBatch,
+		Files: make([]sandbox.File, len(m.Files)),
+	}
+	for i, id := range m.Files {
+		manifest.Files[i] = sandbox.File{Message: m.ID, ID: id}
+	}
+	return manifest
 }
 
 func (s *state) messages(m bitrix24.Input, key, ref string) []api.TextMessage {

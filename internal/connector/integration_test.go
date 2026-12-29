@@ -61,6 +61,8 @@ bitrix24:
 allowed_chat_ids: [7]
 allowed_user_ids: [1,2]
 direct_messages: true
+files:
+  service: bitrix24
 ---
 Answer in Russian.`
 
@@ -84,7 +86,7 @@ func testMessages(t *testing.T) *localize.Catalog {
 
 func TestTextOnlyWorkflow(t *testing.T) {
 	const portal = "test.invalid"
-	w := loadRoutes(t).Chat("chat7")
+	w := loadRoutes(t, "files:\n  service: bitrix24\n", "").Chat("chat7")
 	s := state{Dialog: "chat7", Workflow: w.ID, Queue: []request{{Input: bitrix24.Input{ID: 1, Author: 1, Text: "hello"}}}}
 	for _, step := range []string{"session", "run"} {
 		p, notice := s.prepare(w, portal, testMessages(t))

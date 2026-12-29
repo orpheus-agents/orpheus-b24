@@ -16,3 +16,4 @@ address=$(docker port "$name" 5432/tcp)
 export TEST_DATABASE_URL="postgres://postgres:local-test-only@$address/b24_test?sslmode=disable"
 unset TEST_ORPHEUS_URL TEST_ORPHEUS_API_KEY
 go test -race -count=1 -timeout 90s ./...
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s internal/sandbox

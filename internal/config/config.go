@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/orpheus-agents/orpheus-b24/internal/sandbox"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -26,24 +27,31 @@ type Bot struct {
 	TokenEnv   string `yaml:"token_env"`
 }
 
+type Files struct {
+	Service  string `yaml:"service"`
+	MaxFile  int64  `yaml:"max_file_bytes"`
+	MaxBatch int64  `yaml:"max_batch_bytes"`
+	MaxCount int    `yaml:"max_files"`
+}
+
 type Workflow struct {
-	ID       string   `yaml:"id"`
-	Revision string   `yaml:"revision"`
-	Bot      Bot      `yaml:"bitrix24"`
-	Profile  string   `yaml:"profile"`
-	Template string   `yaml:"sandbox_template"`
-	Direct   bool     `yaml:"direct_messages"`
-	Users    []int64  `yaml:"allowed_user_ids"`
-	Chats    []int64  `yaml:"allowed_chat_ids"`
-	Services []string `yaml:"services"`
-
-	Timeout int `yaml:"run_timeout_seconds"`
-
-	MaxTokens    int64  `yaml:"max_session_tokens"`
-	Commentary   bool   `yaml:"send_commentary_messages"`
-	Instructions string `yaml:"-"`
-
-	Version string `yaml:"-" json:"-"`
+	ID           string   `yaml:"id"`
+	Revision     string   `yaml:"revision"`
+	Bot          Bot      `yaml:"bitrix24"`
+	Profile      string   `yaml:"profile"`
+	Template     string   `yaml:"sandbox_template"`
+	Direct       bool     `yaml:"direct_messages"`
+	Users        []int64  `yaml:"allowed_user_ids"`
+	Chats        []int64  `yaml:"allowed_chat_ids"`
+	Services     []string `yaml:"services"`
+	Files        Files    `yaml:"files"`
+	Timeout      int      `yaml:"run_timeout_seconds"`
+	HookTimeout  int      `yaml:"hook_timeout_seconds"`
+	MaxTokens    int64    `yaml:"max_session_tokens"`
+	Commentary   bool     `yaml:"send_commentary_messages"`
+	Instructions string   `yaml:"-"`
+	BeforeRun    string   `yaml:"-" json:"-"`
+	Version      string   `yaml:"-" json:"-"`
 }
 
 type Routes struct {
@@ -97,7 +105,11 @@ func parse(b []byte) (*Workflow, error) {
 	if !ok || !strings.HasPrefix(header, "---\n") || strings.TrimSpace(body) == "" || len(b) > 512<<10 {
 		return nil, errors.New("expected YAML front matter and Markdown instructions (max 512 KiB)")
 	}
-	w := &Workflow{Timeout: 3600, MaxTokens: 1_000_000, Instructions: strings.TrimSpace(body)}
+	w := &Workflow{
+		Timeout: 3600, HookTimeout: 120, MaxTokens: 1_000_000,
+		Files:        Files{MaxFile: 10 << 20, MaxBatch: 20 << 20, MaxCount: 5},
+		Instructions: strings.TrimSpace(body),
+	}
 	if err := checkIDs([]byte(header)); err != nil {
 		return nil, err
 	}
@@ -112,13 +124,22 @@ func parse(b []byte) (*Workflow, error) {
 	if w.Bot.ID <= 0 || !env.MatchString(w.Bot.WebhookEnv) || !env.MatchString(w.Bot.TokenEnv) || w.Bot.TokenEnv == w.Bot.WebhookEnv {
 		return nil, errors.New("invalid bot configuration")
 	}
-	if w.Timeout < 1 || w.Timeout > 2147483647 || w.MaxTokens < 1 {
-		return nil, errors.New("invalid limits")
+	if w.Timeout < 1 || w.Timeout > 2147483647 || w.MaxTokens < 1 || w.HookTimeout < 1 || w.HookTimeout > 2147483647 {
+		return nil, errors.New("invalid execution limits")
+	}
+	if w.Files.MaxCount < 1 || w.Files.MaxCount > 100 || w.Files.MaxFile < 1 || w.Files.MaxBatch < w.Files.MaxFile || w.Files.MaxBatch > 100<<20 {
+		return nil, errors.New("invalid file limits")
+	}
+	if w.Files.Service != "" && !code.MatchString(w.Files.Service) {
+		return nil, errors.New("invalid file service")
 	}
 	for i, v := range w.Services {
-		if !code.MatchString(v) || slices.Contains(w.Services[:i], v) {
-			return nil, errors.New("invalid or duplicate service")
+		if !code.MatchString(v) || slices.Contains(w.Services[:i], v) || w.Files.Service == v {
+			return nil, errors.New("invalid, duplicate or hook-only service")
 		}
+	}
+	if w.Files.Service != "" {
+		w.BeforeRun = sandbox.BeforeRun()
 	}
 	w.Version = w.sessionVersion()
 	return w, nil
@@ -130,6 +151,7 @@ func Load(dir string) (*Routes, error) {
 		return nil, err
 	}
 	r := &Routes{ByID: map[string]*Workflow{}, byAddress: map[string]*Workflow{}}
+	fileServices := make(map[string]bool)
 	for _, f := range entries {
 		name := f.Name()
 		if !f.Type().IsRegular() || !strings.HasSuffix(name, ".md") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "#") {
@@ -148,6 +170,9 @@ func Load(dir string) (*Routes, error) {
 		}
 		r.Bot = w.Bot
 		r.ByID[w.ID] = w
+		if w.Files.Service != "" {
+			fileServices[w.Files.Service] = true
+		}
 		var addresses []string
 		for _, chat := range w.Chats {
 			if chat <= 0 {
@@ -176,6 +201,14 @@ func Load(dir string) (*Routes, error) {
 	if len(r.ByID) == 0 {
 		return nil, errors.New("no workflows")
 	}
+	// Each service code resolves to the same credentials across workflows.
+	for _, w := range r.ByID {
+		for _, service := range w.Services {
+			if fileServices[service] {
+				return nil, fmt.Errorf("workflow %q cannot expose file service %q to the agent", w.ID, service)
+			}
+		}
+	}
 	return r, nil
 }
 
@@ -185,9 +218,13 @@ func (w Workflow) sessionVersion() string {
 	w.Chats = nil
 	w.Direct = false
 	w.Commentary = false
+	if w.BeforeRun == "" {
+		w.Files = Files{}
+		w.HookTimeout = 0
+	}
 	w.Services = slices.Sorted(slices.Values(w.Services))
 	b, _ := json.Marshal(w)
-	return fmt.Sprintf("%x", sha256.Sum256(b))
+	return fmt.Sprintf("%x", sha256.Sum256(append(b, w.BeforeRun...)))
 }
 
 // Treat a deliberately empty list differently from a missing value.
