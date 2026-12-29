@@ -22,6 +22,7 @@ type publication struct {
 // receipt discards just the remaining parts of that reply, even after restart.
 func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 	var p publication
+	var discarded bool
 	err := pgx.BeginFunc(ctx, c.DB, func(tx pgx.Tx) error {
 		var ready bool
 		err := tx.QueryRow(ctx, `
@@ -60,6 +61,7 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 		if err != nil {
 			return err
 		}
+		discarded = tag.RowsAffected() == 1 && status == "discarded"
 		if tag.RowsAffected() == 0 || status != "sending" {
 			p.seq = 0
 		}
@@ -68,15 +70,23 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
+	if err == nil && discarded {
+		c.metrics.discarded.Inc()
+	}
 	if err != nil || p.seq == 0 {
 		return false, err
 	}
 
+	c.metrics.sends.Inc()
+	if p.attempt > 0 {
+		c.metrics.retries.Inc()
+	}
 	mid, sendErr := c.Bot.SendReserved(ctx, p.msg)
 	status := "sent"
 	delay := time.Duration(0)
 	var apiErr *bitrix24.Error
 	if sendErr != nil {
+		c.metrics.failures.Inc()
 		status = "unknown"
 		if errors.As(sendErr, &apiErr) {
 			switch {
@@ -111,6 +121,9 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 	})
 	if err != nil {
 		return false, err
+	}
+	if status == "discarded" {
+		c.metrics.discarded.Inc()
 	}
 	if apiErr != nil && apiErr.Fatal() {
 		return false, apiErr

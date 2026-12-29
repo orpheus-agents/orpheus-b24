@@ -8,9 +8,9 @@ docker compose exec b24-db psql -U bitrix24 -d bitrix24 -c "SELECT seq,kind,stat
 | Symptom | What to check |
 |---|---|
 | Startup fails | Check migrations, bot ownership and duplicate instances. The PostgreSQL lock applies only to one database. |
-| No events | Check `b24_last_successful_poll_seconds` on `/metrics`. Events may expire after 24 hours. |
+| No events | Check `orpheus_b24_last_poll_timestamp_seconds` on `/metrics`. Events may expire after 24 hours. |
 | Missing reply | Check the chat before resending. Lost receipts and interrupted sends become `unknown`. Unconfirmed parts block the rest of that reply. |
-| Missing file | Check the download manifest. |
+| Missing file | Check the [download manifest](WORKFLOWS.md#incoming-files). |
 
 Compose maps host `127.0.0.1:8083` to container `:8080`. The standalone `LISTEN_ADDR` defaults to `127.0.0.1:8080`. Keep `/healthz`, `/readyz` and `/metrics` private.
 

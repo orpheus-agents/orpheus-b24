@@ -371,15 +371,15 @@ func TestServiceLoop(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	ch := make(chan error, 1)
-	h := &Health{}
-	go func() { ch <- c.Run(ctx, h) }()
+
+	go func() { ch <- c.Run(ctx) }()
 	select {
 	case <-ctx.Done():
 		t.Fatal("no reply")
 	case e := <-ch:
 		t.Fatal(e)
 	case m := <-b.sent:
-		if m.Text != "DONE" || !h.Ready.Load() {
+		if m.Text != "DONE" || !c.ready.Load() {
 			t.Fatal(m)
 		}
 	}
@@ -759,6 +759,8 @@ func TestMissingGroupQuoteRetriesOnceWithoutQuote(t *testing.T) {
 			t.Fatal("wrong fallback or missing part")
 		}
 	}
+	expectSample(t, samples(t, c), "delivery_retries_total", "1")
+	expectSample(t, samples(t, c), "delivery_attempts_total", "3")
 	must(t, c.update(ctx, first, func(x *change) error { return x.emit("answer", "failed", 1) }))
 	b.sendErr = &bitrix24.Error{Status: 400, Code: "MESSAGE_NOT_FOUND"}
 	for range 2 {

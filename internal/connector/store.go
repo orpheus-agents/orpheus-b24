@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -26,6 +27,8 @@ type Transport interface {
 }
 
 type Connector struct {
+	ready         atomic.Bool
+	metrics       *metrics
 	DB            *pgxpool.Pool
 	Core          *orpheus.Client
 	Bot           Transport
@@ -39,7 +42,7 @@ type Connector struct {
 
 func New(db *pgxpool.Pool, core *orpheus.Client, bot *bitrix24.Client, r *config.Routes, messages *localize.Catalog) *Connector {
 	source := fmt.Sprintf("%s/%d", bot.Portal, bot.ID)
-	return &Connector{DB: db, Core: core, Bot: bot, BotID: bot.ID, Portal: bot.Portal, Routes: r, source: source, messages: messages, RetentionDays: DefaultRetentionDays}
+	return &Connector{metrics: newMetrics(), DB: db, Core: core, Bot: bot, BotID: bot.ID, Portal: bot.Portal, Routes: r, source: source, messages: messages, RetentionDays: DefaultRetentionDays}
 }
 
 type change struct {
@@ -166,7 +169,11 @@ func (c *Connector) poll(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return p.HasMore, c.ingest(ctx, offset, p)
+	if err := c.ingest(ctx, offset, p); err != nil {
+		return false, err
+	}
+	c.metrics.poll.SetToCurrentTime()
+	return p.HasMore, nil
 }
 
 // The next fetch acknowledges every event below the saved offset.

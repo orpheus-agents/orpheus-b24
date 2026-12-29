@@ -582,4 +582,6 @@ func TestStaleProgressCannotBlockNextRun(t *testing.T) {
 	if !ok || (<-b.sent).Text != "answer first" {
 		t.Fatal("stale progress blocked final answer")
 	}
+	expectSample(t, samples(t, c), "delivery_discarded_total", "1")
+	expectSample(t, samples(t, c), "delivery_retries_total", "0")
 }

@@ -6,25 +6,20 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/orpheus-agents/orpheus-b24/internal/bitrix24"
 )
 
-type Health struct {
-	Ready    atomic.Bool
-	LastPoll atomic.Int64
-}
-
-func (c *Connector) Run(parent context.Context, h *Health) error {
+func (c *Connector) Run(parent context.Context) error {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	for {
 		retry, err := c.Core.CheckWorkflows(ctx, c.Routes)
 		if !retry {
 			if err != nil {
+				slog.Error("invalid workflow selection", "reason", err)
 				return err
 			}
 			break
@@ -58,8 +53,8 @@ func (c *Connector) Run(parent context.Context, h *Health) error {
 		return err
 	}
 	var workers sync.WaitGroup
-	h.Ready.Store(true)
-	defer func() { h.Ready.Store(false); cancel(nil); workers.Wait() }()
+	c.ready.Store(true)
+	defer func() { c.ready.Store(false); cancel(nil); workers.Wait() }()
 	workers.Go(func() {
 		for pause(ctx, time.Second) {
 			probe, stop := context.WithTimeout(ctx, 2*time.Second)
@@ -69,6 +64,14 @@ func (c *Connector) Run(parent context.Context, h *Health) error {
 				cancel(errors.New("lost database ownership"))
 				return
 			}
+		}
+	})
+	workers.Go(func() {
+		for ctx.Err() == nil {
+			if err := c.sampleQueue(ctx); err != nil && ctx.Err() == nil {
+				slog.Warn("queue sample failed", "class", fmt.Sprintf("%T", err))
+			}
+			pause(ctx, 15*time.Second)
 		}
 	})
 	if c.RetentionDays > 0 {
@@ -81,7 +84,7 @@ func (c *Connector) Run(parent context.Context, h *Health) error {
 			}
 		})
 	}
-	workers.Go(func() { c.pollLoop(ctx, h, cancel) })
+	workers.Go(func() { c.pollLoop(ctx, cancel) })
 	workers.Go(func() {
 		for ctx.Err() == nil {
 			sent, err := c.dispatch(ctx)
@@ -169,7 +172,7 @@ func pause(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func (c *Connector) pollLoop(ctx context.Context, h *Health, cancel context.CancelCauseFunc) {
+func (c *Connector) pollLoop(ctx context.Context, cancel context.CancelCauseFunc) {
 	backoff := time.Second
 	for ctx.Err() == nil {
 		more, err := c.poll(ctx)
@@ -189,7 +192,6 @@ func (c *Connector) pollLoop(ctx context.Context, h *Health, cancel context.Canc
 				wait = max(wait, apiErr.Retry)
 			}
 		} else {
-			h.LastPoll.Store(time.Now().Unix())
 			backoff = time.Second
 			if more {
 				wait = 2 * time.Second
