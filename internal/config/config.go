@@ -1,0 +1,198 @@
+// Package config loads the routing rules shared by a single portal and bot.
+package config
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
+)
+
+type Bot struct {
+	ID         int64  `yaml:"bot_id"`
+	WebhookEnv string `yaml:"webhook_env"`
+	TokenEnv   string `yaml:"token_env"`
+}
+
+type Workflow struct {
+	ID       string   `yaml:"id"`
+	Revision string   `yaml:"revision"`
+	Bot      Bot      `yaml:"bitrix24"`
+	Profile  string   `yaml:"profile"`
+	Template string   `yaml:"sandbox_template"`
+	Direct   bool     `yaml:"direct_messages"`
+	Users    []int64  `yaml:"allowed_user_ids"`
+	Chats    []int64  `yaml:"allowed_chat_ids"`
+	Services []string `yaml:"services"`
+
+	Timeout int `yaml:"run_timeout_seconds"`
+
+	MaxTokens    int64  `yaml:"max_session_tokens"`
+	Commentary   bool   `yaml:"send_commentary_messages"`
+	Instructions string `yaml:"-"`
+
+	Version string `yaml:"-" json:"-"`
+}
+
+type Routes struct {
+	Bot       Bot
+	ByID      map[string]*Workflow
+	byAddress map[string]*Workflow
+}
+
+func (r *Routes) Chat(dialog string) *Workflow { return r.byAddress[dialog] }
+
+func (r *Routes) Resolve(dialog string, author int64) *Workflow {
+	w := r.Chat(dialog)
+	if w == nil || author <= 0 || author == r.Bot.ID {
+		return nil
+	}
+	if strings.HasPrefix(dialog, "chat") {
+		if len(w.Users) == 0 || slices.Contains(w.Users, author) {
+			return w
+		}
+	} else if dialog == strconv.FormatInt(author, 10) {
+		return w
+	}
+	return nil
+}
+
+var code = regexp.MustCompile("^[a-z][a-z0-9_-]{0,63}$")
+var env = regexp.MustCompile("^[A-Z_][A-Z_0-9]*$")
+
+func parse(b []byte) (*Workflow, error) {
+	b = bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
+	header, body, ok := strings.Cut(string(b), "\n---\n")
+	if !ok || !strings.HasPrefix(header, "---\n") || strings.TrimSpace(body) == "" || len(b) > 512<<10 {
+		return nil, errors.New("expected YAML front matter and Markdown instructions (max 512 KiB)")
+	}
+	w := &Workflow{Timeout: 3600, MaxTokens: 1_000_000, Instructions: strings.TrimSpace(body)}
+	if err := checkIDs([]byte(header)); err != nil {
+		return nil, err
+	}
+	dec := yaml.NewDecoder(strings.NewReader(header))
+	dec.KnownFields(true)
+	if dec.Decode(w) != nil || !errors.Is(dec.Decode(new(any)), io.EOF) {
+		return nil, errors.New("invalid or unknown workflow fields")
+	}
+	if !code.MatchString(w.ID) || strings.TrimSpace(w.Profile) == "" || strings.TrimSpace(w.Template) == "" || strings.TrimSpace(w.Revision) == "" {
+		return nil, errors.New("invalid id, profile, template or revision")
+	}
+	if w.Bot.ID <= 0 || !env.MatchString(w.Bot.WebhookEnv) || !env.MatchString(w.Bot.TokenEnv) || w.Bot.TokenEnv == w.Bot.WebhookEnv {
+		return nil, errors.New("invalid bot configuration")
+	}
+	if w.Timeout < 1 || w.Timeout > 2147483647 || w.MaxTokens < 1 {
+		return nil, errors.New("invalid limits")
+	}
+	for i, v := range w.Services {
+		if !code.MatchString(v) || slices.Contains(w.Services[:i], v) {
+			return nil, errors.New("invalid or duplicate service")
+		}
+	}
+	w.Version = w.sessionVersion()
+	return w, nil
+}
+
+func Load(dir string) (*Routes, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	r := &Routes{ByID: map[string]*Workflow{}, byAddress: map[string]*Workflow{}}
+	for _, f := range entries {
+		name := f.Name()
+		if !f.Type().IsRegular() || !strings.HasSuffix(name, ".md") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "#") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return nil, err
+		}
+		w, err := parse(b)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		if r.ByID[w.ID] != nil || (r.Bot.ID != 0 && w.Bot != r.Bot) {
+			return nil, fmt.Errorf("%s: duplicate workflow or different bot", name)
+		}
+		r.Bot = w.Bot
+		r.ByID[w.ID] = w
+		var addresses []string
+		for _, chat := range w.Chats {
+			if chat <= 0 {
+				return nil, errors.New("invalid chat ID")
+			}
+			addresses = append(addresses, fmt.Sprintf("chat%d", chat))
+		}
+		if len(w.Chats) > 0 && w.Users == nil {
+			return nil, errors.New("set allowed_user_ids explicitly for a group")
+		}
+		for i, u := range w.Users {
+			if u <= 0 || u == w.Bot.ID || slices.Contains(w.Users[:i], u) {
+				return nil, errors.New("invalid or duplicate user ID")
+			}
+			if w.Direct {
+				addresses = append(addresses, strconv.FormatInt(u, 10))
+			}
+		}
+		for _, address := range addresses {
+			if r.byAddress[address] != nil {
+				return nil, fmt.Errorf("%s: overlapping route", name)
+			}
+			r.byAddress[address] = w
+		}
+	}
+	if len(r.ByID) == 0 {
+		return nil, errors.New("no workflows")
+	}
+	return r, nil
+}
+
+// Changing permissions alone must not alter a chat's session.
+func (w Workflow) sessionVersion() string {
+	w.Users = nil
+	w.Chats = nil
+	w.Direct = false
+	w.Commentary = false
+	w.Services = slices.Sorted(slices.Values(w.Services))
+	b, _ := json.Marshal(w)
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+// Treat a deliberately empty list differently from a missing value.
+// A null or malformed user list must not open the group to everyone.
+func checkIDs(header []byte) error {
+	var document yaml.Node
+	if err := yaml.Unmarshal(header, &document); err != nil || len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
+		return errors.New("invalid workflow header")
+	}
+	fields := document.Content[0].Content
+	for i := 0; i < len(fields); i += 2 {
+		key, list := fields[i], fields[i+1]
+		if key.Value == "<<" {
+			return errors.New("YAML merges are not supported")
+		}
+		if key.Value != "allowed_user_ids" && key.Value != "allowed_chat_ids" {
+			continue
+		}
+		if list.Kind != yaml.SequenceNode {
+			return fmt.Errorf("%s must be an explicit list", key.Value)
+		}
+		for _, id := range list.Content {
+			if id.ShortTag() != "!!int" || strings.Trim(id.Value, "0123456789") != "" || strings.HasPrefix(id.Value, "0") {
+				return fmt.Errorf("%s must contain positive decimal IDs", key.Value)
+			}
+		}
+	}
+	return nil
+}
