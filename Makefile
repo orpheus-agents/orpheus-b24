@@ -11,6 +11,8 @@ check: lint test
 lint: ACCESS = ro
 lint:
 	go mod tidy -diff
+	docker run --rm -i hadolint/hadolint:v2.15.1 < Dockerfile
+	POSTGRES_PASSWORD=mock docker compose --env-file /dev/null -f compose.yaml config --quiet
 	go fix -diff ./...
 	go vet ./...
 	$(LINTER) -v orpheus-b24-v2-mod:/go/pkg/mod -v orpheus-b24-v2-lint:/root/.cache \
@@ -28,3 +30,11 @@ fix:
 
 gofix:
 	go fix ./...
+
+IMAGE ?= orpheus-b24:local
+.PHONY: image smoke
+image:
+	docker build -t "$(IMAGE)" .
+
+smoke: image
+	./scripts/smoke.sh "$(IMAGE)"

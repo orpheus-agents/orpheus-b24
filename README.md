@@ -12,6 +12,8 @@
 A Go connector for talking to [Orpheus](https://orpheus-agents.github.io/)
 agents in Bitrix24 Messenger.
 
+[Connect a bot](docs/RUN.md) · [Workflows](docs/WORKFLOWS.md) · [Operations](docs/PROCESS.md) · [Diagnostics](docs/STORAGE.md) · [Development](docs/development.md)
+
 ## License
 
 Licensed under the GNU Affero General Public License, version 3 only

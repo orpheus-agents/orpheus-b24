@@ -1,18 +1,137 @@
 # Connect a Bitrix24 Messenger bot
 
-Use one process, one database and one bot per portal. The connector polls
+Use one bot, database and connector per portal. The connector polls
 `imbot.v2.Event.get` over HTTPS. No public listener is required.
+Start with a working [Orpheus 0.28.0+ deployment](PROCESS.md#orpheus).
 
-1. Check that the portal supports [the bot API](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/revision-get.html).
-2. Create an incoming REST webhook with the `imbot` scope. Keep its full
-   URL in `B24_WEBHOOK_URL`. Do not put it in logs or Git.
-3. [Register the bot](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/quick-start.html) with type `bot` and `eventMode=fetch`.
-   Set `B24_BOT_TOKEN` to its token and `bitrix24.bot_id` to the returned ID.
-4. [Register](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/commands/command-register.html)
-   `id`, `help`, `status`, `stop` and `new` with `common=false`.
+## 1. Configure the connector
 
-Use [workflows](WORKFLOWS.md) to grant access. Stop other consumers of the
-same bot's event queue before starting the connector.
+Run once from the repository root. Skip `make image` for a published image.
+
+```sh
+make image
+install -m 600 .env.example .env
+mkdir workflows.local
+cp workflows/assistant.md workflows.local/
+```
+
+In Bitrix24, open **Developers → Other → Incoming webhook**. Grant only
+`imbot`, save the webhook and [check API access](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/revision-get.html).
+Fill in `.env`. Keep secrets out of Git and logs.
+
+| Variable | Value |
+|---|---|
+| `B24_WEBHOOK_URL` | Full webhook URL, e.g. `https://portal.example/rest/1/<secret>/`, without a method name |
+| `B24_BOT_TOKEN` | Generate once with `openssl rand -hex 16` or reuse the registered bot's token |
+| `POSTGRES_PASSWORD` | Run `openssl rand -hex 32` for a new connector database |
+| `ORPHEUS_BASE_URL` | Orpheus API origin reachable from the container, without `/api/v1` |
+| `ORPHEUS_API_KEY` | One service key from Orpheus `PUBLIC_API_KEYS`, without the `Bearer` prefix |
+| `B24_LANGUAGE` | Connector replies in `en` (default) or `ru` |
+| `B24_RETENTION_DAYS` | [Delivery record retention](STORAGE.md#retention) in days, default `30` |
+| `B24_IMAGE` | Optional. For a release, set `retailcrm/orpheus-b24:<version>` without the leading `v` |
+
+### Reach Orpheus in another Compose project
+
+If Orpheus runs on a separate Docker network, add the following to
+`compose.override.yaml`. Use the actual network name and set `ORPHEUS_BASE_URL`
+to match the API service, e.g. `http://api:8000` for a service named `api`.
+
+```yaml
+services:
+  connector:
+    networks: [default, core]
+networks:
+  core:
+    external: true
+    name: replace_with_orpheus_network
+```
+
+## 2. Register the bot and commands
+
+If the bot and commands already exist, skip to step 3 with the bot ID.
+Otherwise, replace `my_team_orpheus` with a unique code. Run this in Bash
+with curl 8.3+ and jq. Only source a trusted, shell-compatible `.env`.
+
+```bash
+(
+  set -euo pipefail
+  source ./.env
+  : "${B24_WEBHOOK_URL:?}" "${B24_BOT_TOKEN:?}"
+  export B24_WEBHOOK_URL="${B24_WEBHOOK_URL%/}"
+
+  b24() {
+    curl -sS --fail-with-body --variable %B24_WEBHOOK_URL \
+      --expand-url "{{B24_WEBHOOK_URL}}/imbot.v2.$1" --json @- |
+      jq -er '.result.bot.id // .result.command.command // error(.error // "Missing result")'
+  }
+
+  bot_id=$(b24 Bot.register <<EOF
+  {"fields": {
+    "code": "my_team_orpheus",
+    "botToken": "$B24_BOT_TOKEN",
+    "type": "bot",
+    "eventMode": "fetch",
+    "properties": {"name": "Orpheus"}
+  }}
+EOF
+  )
+  echo "bot_id: $bot_id"
+
+  for cmd in id help status stop new; do
+    b24 Command.register <<EOF
+    {
+      "botId": $bot_id,
+      "botToken": "$B24_BOT_TOKEN",
+      "fields": {"command": "$cmd", "common": false}
+    }
+EOF
+  done
+)
+```
+
+Expect a numeric [bot ID](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/quick-start.html)
+and [five commands](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/commands/command-register.html)
+available only in chats with the bot.
+
+## 3. Start with Docker Compose
+
+Edit the YAML between the two `---` lines in `workflows.local/assistant.md`.
+Set `bitrix24.bot_id` to the bot ID and use active Orpheus names for `profile`
+and `sandbox_template`. Leave both access lists empty. Keep the file readable
+by UID 65532. Stop any other process polling this bot.
+
+```sh
+docker compose run --rm --no-deps connector check &&
+docker compose run --rm --no-deps connector validate &&
+docker compose up -d &&
+docker compose ps -a
+```
+
+- `check` reads local settings. `validate` checks the Orpheus catalog and bot.
+  Both exit with code 0 on success and may print nothing.
+- Wait for `migrate` to exit with code 0 and both `b24-db` and `connector` to
+  become healthy. Run these checks twice on the Docker host, ten seconds apart.
+  Expect HTTP 200 and an increasing [poll timestamp](PROCESS.md#health-and-metrics).
+
+```sh
+curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8083/readyz
+curl -fsS http://127.0.0.1:8083/metrics | grep '^orpheus_b24_last_poll_timestamp_seconds '
+```
+
+## 4. Grant access and test
+
+1. Send `/id` in a private chat with the bot. Copy your **user ID**.
+2. Set `allowed_user_ids: [12]` in `workflows.local/assistant.md`, replacing
+   `12` with your ID. Keep `allowed_chat_ids: []` for private chats only.
+3. Run `docker compose restart connector` to reload the workflow.
+4. Send `/help` to see all five commands. Ask a short question and check
+   the answer in chat and the completed run in Orpheus.
+
+After editing `.env`, run `docker compose up -d` again. Keep the database
+volume when upgrading. The connector and database restart with the host
+unless you stopped them manually.
+
+See [group access](WORKFLOWS.md#routing) and [troubleshooting](STORAGE.md).
 
 ## Commands
 

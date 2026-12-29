@@ -1,0 +1,53 @@
+name: orpheus-b24
+x-app: &app
+  image: ${B24_IMAGE:-orpheus-b24:local}
+  environment: &db-env
+    DATABASE_URL: postgres://bitrix24:${POSTGRES_PASSWORD:?Set a hex POSTGRES_PASSWORD}@b24-db:5432/bitrix24?sslmode=disable
+
+services:
+  b24-db:
+    image: postgres:16.10
+    environment:
+      POSTGRES_DB: bitrix24
+      POSTGRES_USER: bitrix24
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "bitrix24", "-d", "bitrix24"]
+      interval: 3s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    <<: *app
+    command: ["migrate"]
+    healthcheck:
+      disable: true
+    depends_on:
+      b24-db:
+        condition: service_healthy
+
+  connector:
+    <<: *app
+    environment:
+      <<: *db-env
+      B24_RETENTION_DAYS: ${B24_RETENTION_DAYS:-30}
+      B24_LANGUAGE: ${B24_LANGUAGE-en}
+      B24_WEBHOOK_URL: ${B24_WEBHOOK_URL:-}
+      B24_BOT_TOKEN: ${B24_BOT_TOKEN:-}
+      ORPHEUS_BASE_URL: ${ORPHEUS_BASE_URL:-http://app:8000}
+      ORPHEUS_API_KEY: ${ORPHEUS_API_KEY:-}
+      WORKFLOWS_DIR: /workflows
+      LISTEN_ADDR: ":8080"
+    volumes:
+      - ./workflows.local:/workflows:ro
+    ports:
+      - "127.0.0.1:8083:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  data:
