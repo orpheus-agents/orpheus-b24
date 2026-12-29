@@ -13,6 +13,7 @@ allowed_chat_ids: [7]
 ```
 
 - Private chats require a listed user and `direct_messages: true`.
+- Forwarded messages never start tasks or run commands. Send a new message to the bot and quote the original for context.
 - Groups require a listed chat and an explicit user list. **An empty user list lets every human in a listed group start, stop and reset tasks.** A missing or null list is invalid.
 - In groups, mention the bot. You can also reply to the bot in the same chat. The first part of the answer quotes the question. An author's edit or deletion applies if the connector receives it before the first dispatch to Orpheus.
 

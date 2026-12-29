@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -69,6 +71,25 @@ func (r *Routes) Resolve(dialog string, author int64) *Workflow {
 
 var code = regexp.MustCompile("^[a-z][a-z0-9_-]{0,63}$")
 var env = regexp.MustCompile("^[A-Z_][A-Z_0-9]*$")
+
+// NormalizeHost makes an explicit default port equivalent to an omitted one.
+func NormalizeHost(u *url.URL) error {
+	if u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return errors.New("invalid host or port")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return errors.New("port must be between 1 and 65535")
+		}
+		if u.Scheme == "https" && n == 443 || u.Scheme == "http" && n == 80 {
+			u.Host = strings.TrimSuffix(u.Host, ":"+port)
+		} else {
+			u.Host = net.JoinHostPort(u.Hostname(), strconv.FormatUint(n, 10))
+		}
+	}
+	return nil
+}
 
 func parse(b []byte) (*Workflow, error) {
 	b = bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
