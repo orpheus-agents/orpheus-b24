@@ -193,3 +193,36 @@ func TestRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestReplaySessionPages(t *testing.T) {
+	sid, rid := uuid.New(), uuid.New()
+	c := mockCore(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/gateway/api/v1/sessions/"+sid.String()+"/events" || r.Method != "GET" {
+			t.Error("wrong event endpoint")
+		}
+		after := r.URL.Query().Get("after")
+		var seq string
+		switch after {
+		case "4":
+			seq = "5"
+		case "5":
+			seq = "6"
+		default:
+			t.Error("wrong cursor", after)
+			w.WriteHeader(400)
+			return
+		}
+		item := api.RunEvent{Type: "run.updated", ID: seq, SessionID: sid, Data: api.Run{ID: rid, SessionID: sid, Status: api.RunStatusRunning}}
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": []api.RunEvent{item}, "next_cursor": seq, "has_more": seq == "5"})
+	})
+	var got []int64
+	if err := c.Replay(t.Context(), sid, 4, func(u Update) error { got = append(got, u.Sequence); return nil }); err != nil || fmt.Sprint(got) != "[5 6]" {
+		t.Fatal(got, err)
+	}
+	for _, bad := range []string{`{"items":[],"next_cursor":"4","has_more":true}`, `{"items":[],"next_cursor":"9"}`, `{"items":[{}],"next_cursor":"5"}`} {
+		invalid := mockCore(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, bad) })
+		if err := invalid.Replay(t.Context(), sid, 4, func(Update) error { t.Fatal("invalid event"); return nil }); err == nil {
+			t.Fatal("accepted invalid page", bad)
+		}
+	}
+}

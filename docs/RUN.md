@@ -13,3 +13,22 @@ Use one process, one database and one bot per portal. The connector polls
 
 Use [workflows](WORKFLOWS.md) to grant access. Stop other consumers of the
 same bot's event queue before starting the connector.
+
+## Commands
+
+Select a native bot command. A command in quoted or forwarded text has no effect.
+The bot answers private commands directly. In groups it sends an ordinary
+reply to avoid the command response time limit. If Bitrix24 reports that
+the original message is missing, the bot can reply without the quote.
+
+| Command | Result |
+|---|---|
+| `/id` | Shows the caller's user and chat IDs without starting an agent. Works before access is granted. |
+| `/help` | Lists all commands. |
+| `/status` | Shows progress and, for an existing session, the profile and token usage. |
+| `/stop` | Requests cancellation and clears the chat queue for everyone. Keeps history. A finished answer can still arrive. |
+| `/new` | Resets the chat for everyone, cancels work and drops pending replies. Does not recall delivered messages. |
+
+Only `/id` is public. Allowed users share one group conversation. Private chats
+stay separate. During a task the agent can receive a text clarification. If
+it cannot accept one, the connector queues the text for another run.

@@ -125,22 +125,65 @@ func readFrame(r *bufio.Reader) (frame, error) {
 	}
 }
 
+// Replay reads the same session log without a long-lived connection.
+// The caller commits each update using the same cursor as the live stream.
+func (c *Client) Replay(ctx context.Context, session uuid.UUID, after int64, consume func(Update) error) error {
+	for {
+		cursor := strconv.FormatInt(after, 10)
+		resp, err := c.api.GetEvents(ctx, session, &api.GetEventsParams{After: &cursor})
+		var page struct {
+			Items   []json.RawMessage
+			HasMore bool   `json:"has_more"`
+			Next    string `json:"next_cursor"`
+		}
+		if err := read(resp, err, &page, http.StatusOK); err != nil {
+			return err
+		}
+		if page.Items == nil || page.HasMore && len(page.Items) == 0 {
+			return errResponse
+		}
+		for _, raw := range page.Items {
+			update, err := decodeEvent(raw, session, "", "")
+			if err != nil || update.Sequence <= after {
+				return errResponse
+			}
+			if err := consume(update); err != nil {
+				return err
+			}
+			after = update.Sequence
+		}
+		if page.Next != strconv.FormatInt(after, 10) {
+			return errResponse
+		}
+		if !page.HasMore {
+			return nil
+		}
+	}
+}
+
 func (f frame) decode(session uuid.UUID) (Update, error) {
-	n, err := strconv.ParseInt(f.id, 10, 64)
-	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != f.id {
+	if f.id == "" {
 		return Update{}, errResponse
 	}
+	return decodeEvent(f.data, session, f.id, f.kind)
+}
+
+func decodeEvent(data []byte, session uuid.UUID, id, kind string) (Update, error) {
 	var header struct {
 		ID, Type string
 		Session  uuid.UUID `json:"session_id"`
 		Data     json.RawMessage
 	}
-	if json.Unmarshal(f.data, &header) != nil || header.ID != f.id || header.Session != session ||
-		(f.kind != "" && header.Type != f.kind) || len(header.Data) == 0 || header.Data[0] != '{' {
+	if json.Unmarshal(data, &header) != nil || header.Session != session ||
+		(id != "" && header.ID != id) || (kind != "" && header.Type != kind) || len(header.Data) == 0 || header.Data[0] != '{' {
+		return Update{}, errResponse
+	}
+	n, err := strconv.ParseInt(header.ID, 10, 64)
+	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != header.ID {
 		return Update{}, errResponse
 	}
 	var event api.Event
-	if err = json.Unmarshal(f.data, &event); err != nil {
+	if err = json.Unmarshal(data, &event); err != nil {
 		return Update{}, err
 	}
 	payload, err := event.ValueByDiscriminator()
