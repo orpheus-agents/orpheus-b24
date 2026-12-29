@@ -19,7 +19,7 @@ lint:
 	go build ./...
 
 test:
-	go test -race -count=1 ./...
+	./scripts/test.sh
 
 fix: ACCESS = rw
 fix:
