@@ -42,6 +42,7 @@ No scrape queries the database or the portal.
 | `last_poll_timestamp_seconds` | Last successful poll and commit, including empty pages. Failures leave it unchanged. |
 | `queue_sample_timestamp_seconds` | Time of the last successful queue query. Check it before relying on queue gauges. |
 | `pending_inputs` | Messages waiting for preparation. Excludes prepared requests and accepted clarifications. |
+| `oldest_input_age_seconds` | Seconds since receipt of the oldest queued request at sampling time. Zero when no timestamp is available. |
 | `active_runs` | Dialogs with a run ID. This can include a run awaiting cancellation. |
 | `pending_cancellations` | Dialogs awaiting cancellation or reconciliation. |
 | `pending_deliveries` | Queued reply parts, including scheduled retries. |
@@ -53,3 +54,8 @@ No scrape queries the database or the portal.
 The process samples queue gauges immediately after recovery and 15 seconds
 after each query, with a four-second timeout. Failed queries retain the
 previous values and timestamp. Delivery counters change at dispatch.
+
+Each workflow reserves up to `max_concurrent_runs` slots (default 10).
+A pending submission, active run or cancellation occupies one slot per dialog.
+Clarifications use the same slot. Set `draining: true` to pause submissions
+and retries while collecting results. Queued work survives a restart.

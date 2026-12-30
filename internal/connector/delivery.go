@@ -28,6 +28,16 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 		if err != nil {
 			return err
 		}
+		// The dialog lock serializes promotion, claim and receipt commits.
+		current, err := tx.CurrentDelivery(ctx, p.Seq)
+		if errors.Is(err, pgx.ErrNoRows) {
+			p.Seq = 0
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		p.Kind = current.Kind
 		msg = bitrix24.Outgoing{
 			DialogID: x.s.Dialog, Text: p.Body, ReplyID: p.ReplyID,
 			CommandID: p.CommandID, TemplateID: p.TemplateID,
@@ -96,28 +106,47 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 		}
 		slog.Warn("Bitrix24 publication", "seq", p.Seq, "status", status, "error", sendErr)
 	}
-	ack, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	err = c.update(ack, p.Dialog, func(x *change) error {
-		if status == "queued" && stale(p, &x.s) {
-			status = "discarded"
-		}
-		n, err := x.tx.FinishDelivery(ack, db.FinishDeliveryParams{
-			Seq: p.Seq, Status: status, MessageID: mid, Due: time.Now().Add(delay), ReplyID: msg.ReplyID,
+	// Retry only the database receipt. A slow poll may hold this row for
+	// up to pageWriteTimeout. A retry must never send a second command.
+	for {
+		ack, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		err = c.update(ack, p.Dialog, func(x *change) error {
+			current, err := x.tx.CurrentDelivery(ack, p.Seq)
+			if err != nil {
+				return err
+			}
+			if current.Status != "sending" {
+				return nil
+			}
+			p.Kind = current.Kind
+			if status == "queued" && stale(p, &x.s) {
+				status = "discarded"
+			}
+			n, err := x.tx.FinishDelivery(ack, db.FinishDeliveryParams{
+				Seq: p.Seq, Status: status, MessageID: mid, Due: time.Now().Add(delay), ReplyID: msg.ReplyID,
+			})
+			if err != nil {
+				return err
+			}
+			if status == "discarded" {
+				x.tx.discarded += n
+			}
+			if p.Kind == "answer" && status == "sent" && x.s.Generation == p.Generation {
+				x.s.remember(record{Role: "previous_agent_answer", Text: msg.Text, ID: mid, Turn: p.TurnNo})
+			}
+			return nil
 		})
-		if err != nil {
-			return err
+		cancel()
+		if err == nil {
+			break
 		}
-		if status == "discarded" {
-			x.tx.discarded += n
+		if ctx.Err() != nil {
+			return false, err
 		}
-		if p.Kind == "answer" && status == "sent" && x.s.Generation == p.Generation {
-			x.s.remember(record{Role: "previous_agent_answer", Text: msg.Text, ID: mid, Turn: p.TurnNo})
+		slog.Warn("retrying delivery receipt", "seq", p.Seq)
+		if !pause(ctx, time.Second) {
+			return false, ctx.Err()
 		}
-		return nil
-	})
-	if err != nil {
-		return false, err
 	}
 	if apiErr != nil && apiErr.Fatal() {
 		return false, apiErr
@@ -130,4 +159,37 @@ func stale(p db.NextDeliveryRow, s *state) bool {
 		return true
 	}
 	return p.Kind == "progress" && (p.TurnNo != s.Turn || !s.canReportProgress())
+}
+
+// A progress message may become the answer without changing its ID. Reuse
+// its receipts (including an in-flight send) only for the same rendered text.
+func (x *change) promote() (string, error) {
+	s := &x.s
+	var remaining []string
+	for _, answer := range s.Answers {
+		rows, err := x.tx.ProgressParts(x.ctx, db.ProgressPartsParams{Source: x.c.source, Dialog: s.key(), Generation: s.Generation, TurnNo: s.Turn, AgentMessageID: &answer.ID})
+		if err != nil {
+			return "", err
+		}
+		parts := bitrix24.Parts(answer.Text)
+		var ids []int64
+		for i, row := range rows {
+			if i >= len(parts) || row.Body != parts[i] || (row.Status != "sent" && row.Status != "sending") {
+				break
+			}
+			ids = append(ids, row.Seq)
+			if row.PublishedID != nil {
+				s.remember(record{Role: "previous_agent_answer", Text: row.Body, ID: *row.PublishedID, Turn: s.Turn})
+			}
+		}
+		if len(ids) > 0 {
+			if err := x.tx.PromoteParts(x.ctx, ids); err != nil {
+				return "", err
+			}
+		}
+		if len(ids) < len(parts) {
+			remaining = append(remaining, strings.Join(parts[len(ids):], ""))
+		}
+	}
+	return strings.Join(remaining, "\n\n"), nil
 }

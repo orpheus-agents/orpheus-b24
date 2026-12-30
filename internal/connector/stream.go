@@ -99,7 +99,7 @@ func (c *Connector) observe(ctx context.Context, sub subscription) error {
 			return nil
 		}
 		if final != nil {
-			if e, ok := event.Value.(api.MessageEvent); ok && e.Data.RunID == sub.run && e.Data.Role == api.User && confirmed(e.Data) {
+			if e, ok := event.Value.(api.MessageEvent); ok && e.Data.RunID == sub.run && (e.Data.Role == api.User && confirmed(e.Data) || e.Data.Role == api.Assistant && e.Data.Kind != nil && *e.Data.Kind == api.Answer) {
 				receipts = append(receipts, e.Data)
 			}
 			return nil
@@ -307,7 +307,6 @@ func (x *change) messageUpdate(m api.Message) error {
 	switch *m.Kind {
 	case api.Answer:
 		s.addAnswer(m)
-		return x.clearProgress()
 	case api.Progress:
 		w := x.c.Routes.Chat(s.Dialog)
 		if w != nil && w.Commentary && s.canReportProgress() && m.ID != s.LastProgress {

@@ -8,7 +8,7 @@ SELECT state, due FROM b24_dialogs WHERE source = $1 AND id = $2 FOR UPDATE;
 UPDATE b24_dialogs SET state = $3, due = $4 WHERE source = $1 AND id = $2;
 
 -- name: ListDialogs :many
-SELECT id FROM b24_dialogs WHERE source = $1;
+SELECT id FROM b24_dialogs WHERE source = $1 AND id > $2 ORDER BY id LIMIT 256;
 
 -- name: DueDialogs :many
 SELECT id FROM b24_dialogs
@@ -22,7 +22,16 @@ FROM b24_dialogs WHERE source = $1 AND state ? 'Run';
 
 -- name: QueueStats :one
 SELECT COALESCE(sum(jsonb_array_length(NULLIF(state->'Queue', 'null'::jsonb))), 0)::bigint AS pending,
+       COALESCE(min((state->'Queue'->0->>'Received')::bigint),0)::bigint AS oldest_ms,
        count(*) FILTER (WHERE state ? 'Run') AS active,
        count(*) FILTER (WHERE state->>'Cancel' IS NOT NULL) AS cancelling,
        (SELECT count(*) FROM b24_outbox o WHERE o.source = sqlc.arg(source) AND o.status = 'queued')::bigint AS queued
 FROM b24_dialogs d WHERE d.source = sqlc.arg(source);
+
+-- name: LockAdmissions :exec
+SELECT pg_advisory_xact_lock(hashtextextended(sqlc.arg(workflow_key)::text, 1));
+
+-- name: OccupiedSlots :one
+SELECT count(*) FROM b24_dialogs
+WHERE source=$1 AND state->>'Workflow'=sqlc.arg(workflow)::text
+  AND (state ? 'Run' OR state->>'Pending' IS NOT NULL OR state->>'Cancel' IS NOT NULL);

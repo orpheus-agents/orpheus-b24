@@ -1,7 +1,7 @@
 -- name: EnqueuePart :one
 INSERT INTO b24_outbox (source, dialog, generation, kind, body, reply_id, command_id,
-                        requester, previous_seq, turn_no, template_id)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING seq;
+                        requester, previous_seq, turn_no, template_id, agent_message_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING seq;
 
 -- name: SentMessage :one
 SELECT EXISTS (
@@ -52,4 +52,15 @@ WHERE seq = $1 AND status = 'queued';
 -- name: FinishDelivery :execrows
 UPDATE b24_outbox SET status = $2, published_id = NULLIF(sqlc.arg(message_id)::bigint, 0),
     due = $3, reply_id = $4
-WHERE seq = $1;
+WHERE seq = $1 AND status = 'sending';
+
+-- name: ProgressParts :many
+SELECT seq, body, published_id, status FROM b24_outbox
+WHERE source=$1 AND dialog=$2 AND generation=$3 AND turn_no=$4
+  AND kind='progress' AND agent_message_id=$5 ORDER BY seq;
+
+-- name: PromoteParts :exec
+UPDATE b24_outbox SET kind='answer' WHERE seq=ANY(sqlc.arg(ids)::bigint[]);
+
+-- name: CurrentDelivery :one
+SELECT kind, status FROM b24_outbox WHERE seq=$1;

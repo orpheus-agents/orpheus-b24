@@ -30,6 +30,8 @@ func (c *Connector) step(ctx context.Context, id string) error {
 			do = func() error { return c.cancel(ctx, id, op, requested) }
 		case w == nil || w.ID != s.Workflow:
 			return nil
+		case w.Draining:
+			return nil
 		case s.Pending != nil:
 			s.Pending.Unsent = false
 			p := *s.Pending
@@ -51,6 +53,21 @@ func (c *Connector) step(ctx context.Context, id string) error {
 					return err
 				}
 				if pending {
+					x.wake(time.Second)
+					return nil
+				}
+			}
+			if !s.active() {
+				// Serialize the count and reservation across dialogs. The committed pending
+				// operation occupies a slot until completion, including uncertain requests.
+				if err := x.tx.LockAdmissions(ctx, c.source+"/"+w.ID); err != nil {
+					return err
+				}
+				n, err := x.tx.OccupiedSlots(ctx, db.OccupiedSlotsParams{Source: c.source, Workflow: w.ID})
+				if err != nil {
+					return err
+				}
+				if n >= int64(w.MaxRuns) {
 					x.wake(time.Second)
 					return nil
 				}
@@ -332,14 +349,32 @@ func (c *Connector) verify(ctx context.Context, id string, f follow) error {
 func (x *change) complete(r api.Run) error {
 	s := &x.s
 	text := s.finish(r, x.c.messages)
+	if len(s.Answers) > 0 && s.LastProgress != uuid.Nil && (r.Status == api.RunStatusCompleted || r.Status == api.RunStatusFailed) {
+		var err error
+		if text, err = x.promote(); err != nil {
+			return err
+		}
+	}
 	s.Answers = nil
 	x.wake(0)
-	if text == "" {
-		return x.clearProgress()
+	if err := x.clearProgress(); err != nil {
+		return err
 	}
 	var reply int64
 	if strings.HasPrefix(s.Dialog, "chat") {
 		reply = s.Anchor
 	}
-	return x.emit("answer", text, reply)
+	if text != "" {
+		if err := x.emit("answer", text, reply); err != nil {
+			return err
+		}
+	}
+	if r.Status == api.RunStatusFailed {
+		code := ""
+		if r.Error != nil {
+			code = orpheus.SafeCode(r.Error.Code)
+		}
+		return x.emit("notice", x.c.messages.Format("failed", localize.Data{Code: code}), reply)
+	}
+	return nil
 }

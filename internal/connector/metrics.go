@@ -12,9 +12,9 @@ import (
 
 // Each process owns one bot. Keep per-chat identifiers out of metrics.
 type metrics struct {
-	handler                                           http.Handler
-	poll, sample, pending, active, cancelling, queued prometheus.Gauge
-	sends, retries, failures, discarded               prometheus.Counter
+	handler                                                   http.Handler
+	poll, sample, pending, oldest, active, cancelling, queued prometheus.Gauge
+	sends, retries, failures, discarded                       prometheus.Counter
 }
 
 func newMetrics() *metrics {
@@ -33,6 +33,7 @@ func newMetrics() *metrics {
 		handler:    promhttp.HandlerFor(r, promhttp.HandlerOpts{MaxRequestsInFlight: 4}),
 		poll:       gauge("last_poll_timestamp_seconds", "Unix time of the last successfully committed Bitrix24 poll, including empty pages."),
 		sample:     gauge("queue_sample_timestamp_seconds", "Unix time of the last successful queue sample."),
+		oldest:     gauge("oldest_input_age_seconds", "Seconds since the oldest queued request was received at the latest sample, zero for an empty queue."),
 		pending:    gauge("pending_inputs", "Queued input messages waiting for preparation at the latest sample."),
 		active:     gauge("active_runs", "Dialogs with an active Orpheus run ID at the latest sample."),
 		cancelling: gauge("pending_cancellations", "Dialogs waiting for cancellation or reconciliation at the latest sample."),
@@ -53,6 +54,11 @@ func (c *Connector) sampleQueue(ctx context.Context) error {
 	}
 	m := c.metrics
 	m.pending.Set(float64(stats.Pending))
+	age := 0.0
+	if stats.OldestMs > 0 {
+		age = max(0, time.Since(time.UnixMilli(stats.OldestMs)).Seconds())
+	}
+	m.oldest.Set(age)
 	m.active.Set(float64(stats.Active))
 	m.cancelling.Set(float64(stats.Cancelling))
 	m.queued.Set(float64(stats.Queued))

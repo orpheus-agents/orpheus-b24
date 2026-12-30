@@ -72,6 +72,11 @@ An interrupted send without a stored UUID or with no attempts left stays
 `unknown`. Check the chat before resending. Later parts wait for a receipt
 and are discarded if the preceding part ends as `failed` or `unknown`.
 
+A slow database write retries the receipt without sending the message again.
+When a progress update becomes a final answer with identical ID and text,
+the connector reuses its delivery. A failed run still delivers the available
+answer. A separate failure notice with a safe error code stays out of history.
+
 ## Sessions and cancellation
 
 After a disconnect, the connector checks the run over REST. A finished run exposes only the last answer part. The connector resumes the stream from its saved cursor to recover earlier parts and receipts. If the stream is still down, it reads the session event log over REST. PostgreSQL commits the final cursor, receipts and outgoing answer together. After a rollback, the connector reads from the last committed cursor.

@@ -30,6 +30,22 @@ func (q *Queries) ClaimDelivery(ctx context.Context, arg ClaimDeliveryParams) (i
 	return result.RowsAffected(), nil
 }
 
+const currentDelivery = `-- name: CurrentDelivery :one
+SELECT kind, status FROM b24_outbox WHERE seq=$1
+`
+
+type CurrentDeliveryRow struct {
+	Kind   string
+	Status string
+}
+
+func (q *Queries) CurrentDelivery(ctx context.Context, seq int64) (CurrentDeliveryRow, error) {
+	row := q.db.QueryRow(ctx, currentDelivery, seq)
+	var i CurrentDeliveryRow
+	err := row.Scan(&i.Kind, &i.Status)
+	return i, err
+}
+
 const deferDelivery = `-- name: DeferDelivery :exec
 UPDATE b24_outbox SET due = $2 WHERE seq = $1 AND status = 'queued'
 `
@@ -81,22 +97,23 @@ func (q *Queries) DiscardQueue(ctx context.Context, arg DiscardQueueParams) (int
 
 const enqueuePart = `-- name: EnqueuePart :one
 INSERT INTO b24_outbox (source, dialog, generation, kind, body, reply_id, command_id,
-                        requester, previous_seq, turn_no, template_id)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING seq
+                        requester, previous_seq, turn_no, template_id, agent_message_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING seq
 `
 
 type EnqueuePartParams struct {
-	Source      string
-	Dialog      string
-	Generation  int64
-	Kind        string
-	Body        string
-	ReplyID     int64
-	CommandID   int64
-	Requester   int64
-	PreviousSeq *int64
-	TurnNo      int64
-	TemplateID  *uuid.UUID
+	Source         string
+	Dialog         string
+	Generation     int64
+	Kind           string
+	Body           string
+	ReplyID        int64
+	CommandID      int64
+	Requester      int64
+	PreviousSeq    *int64
+	TurnNo         int64
+	TemplateID     *uuid.UUID
+	AgentMessageID *uuid.UUID
 }
 
 func (q *Queries) EnqueuePart(ctx context.Context, arg EnqueuePartParams) (int64, error) {
@@ -112,6 +129,7 @@ func (q *Queries) EnqueuePart(ctx context.Context, arg EnqueuePartParams) (int64
 		arg.PreviousSeq,
 		arg.TurnNo,
 		arg.TemplateID,
+		arg.AgentMessageID,
 	)
 	var seq int64
 	err := row.Scan(&seq)
@@ -121,7 +139,7 @@ func (q *Queries) EnqueuePart(ctx context.Context, arg EnqueuePartParams) (int64
 const finishDelivery = `-- name: FinishDelivery :execrows
 UPDATE b24_outbox SET status = $2, published_id = NULLIF($5::bigint, 0),
     due = $3, reply_id = $4
-WHERE seq = $1
+WHERE seq = $1 AND status = 'sending'
 `
 
 type FinishDeliveryParams struct {
@@ -214,6 +232,67 @@ func (q *Queries) PendingAnswer(ctx context.Context, arg PendingAnswerParams) (b
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
+}
+
+const progressParts = `-- name: ProgressParts :many
+SELECT seq, body, published_id, status FROM b24_outbox
+WHERE source=$1 AND dialog=$2 AND generation=$3 AND turn_no=$4
+  AND kind='progress' AND agent_message_id=$5 ORDER BY seq
+`
+
+type ProgressPartsParams struct {
+	Source         string
+	Dialog         string
+	Generation     int64
+	TurnNo         int64
+	AgentMessageID *uuid.UUID
+}
+
+type ProgressPartsRow struct {
+	Seq         int64
+	Body        string
+	PublishedID *int64
+	Status      string
+}
+
+func (q *Queries) ProgressParts(ctx context.Context, arg ProgressPartsParams) ([]ProgressPartsRow, error) {
+	rows, err := q.db.Query(ctx, progressParts,
+		arg.Source,
+		arg.Dialog,
+		arg.Generation,
+		arg.TurnNo,
+		arg.AgentMessageID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ProgressPartsRow{}
+	for rows.Next() {
+		var i ProgressPartsRow
+		if err := rows.Scan(
+			&i.Seq,
+			&i.Body,
+			&i.PublishedID,
+			&i.Status,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const promoteParts = `-- name: PromoteParts :exec
+UPDATE b24_outbox SET kind='answer' WHERE seq=ANY($1::bigint[])
+`
+
+func (q *Queries) PromoteParts(ctx context.Context, ids []int64) error {
+	_, err := q.db.Exec(ctx, promoteParts, ids)
+	return err
 }
 
 const recoverInterrupted = `-- name: RecoverInterrupted :execrows

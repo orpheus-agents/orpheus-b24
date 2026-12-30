@@ -92,11 +92,16 @@ func (q *Queries) EnsureDialog(ctx context.Context, arg EnsureDialogParams) erro
 }
 
 const listDialogs = `-- name: ListDialogs :many
-SELECT id FROM b24_dialogs WHERE source = $1
+SELECT id FROM b24_dialogs WHERE source = $1 AND id > $2 ORDER BY id LIMIT 256
 `
 
-func (q *Queries) ListDialogs(ctx context.Context, source string) ([]string, error) {
-	rows, err := q.db.Query(ctx, listDialogs, source)
+type ListDialogsParams struct {
+	Source string
+	ID     string
+}
+
+func (q *Queries) ListDialogs(ctx context.Context, arg ListDialogsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listDialogs, arg.Source, arg.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -113,6 +118,15 @@ func (q *Queries) ListDialogs(ctx context.Context, source string) ([]string, err
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockAdmissions = `-- name: LockAdmissions :exec
+SELECT pg_advisory_xact_lock(hashtextextended($1::text, 1))
+`
+
+func (q *Queries) LockAdmissions(ctx context.Context, workflowKey string) error {
+	_, err := q.db.Exec(ctx, lockAdmissions, workflowKey)
+	return err
 }
 
 const lockDialog = `-- name: LockDialog :one
@@ -136,8 +150,27 @@ func (q *Queries) LockDialog(ctx context.Context, arg LockDialogParams) (LockDia
 	return i, err
 }
 
+const occupiedSlots = `-- name: OccupiedSlots :one
+SELECT count(*) FROM b24_dialogs
+WHERE source=$1 AND state->>'Workflow'=$2::text
+  AND (state ? 'Run' OR state->>'Pending' IS NOT NULL OR state->>'Cancel' IS NOT NULL)
+`
+
+type OccupiedSlotsParams struct {
+	Source   string
+	Workflow string
+}
+
+func (q *Queries) OccupiedSlots(ctx context.Context, arg OccupiedSlotsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, occupiedSlots, arg.Source, arg.Workflow)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const queueStats = `-- name: QueueStats :one
 SELECT COALESCE(sum(jsonb_array_length(NULLIF(state->'Queue', 'null'::jsonb))), 0)::bigint AS pending,
+       COALESCE(min((state->'Queue'->0->>'Received')::bigint),0)::bigint AS oldest_ms,
        count(*) FILTER (WHERE state ? 'Run') AS active,
        count(*) FILTER (WHERE state->>'Cancel' IS NOT NULL) AS cancelling,
        (SELECT count(*) FROM b24_outbox o WHERE o.source = $1 AND o.status = 'queued')::bigint AS queued
@@ -146,6 +179,7 @@ FROM b24_dialogs d WHERE d.source = $1
 
 type QueueStatsRow struct {
 	Pending    int64
+	OldestMs   int64
 	Active     int64
 	Cancelling int64
 	Queued     int64
@@ -156,6 +190,7 @@ func (q *Queries) QueueStats(ctx context.Context, source string) (QueueStatsRow,
 	var i QueueStatsRow
 	err := row.Scan(
 		&i.Pending,
+		&i.OldestMs,
 		&i.Active,
 		&i.Cancelling,
 		&i.Queued,

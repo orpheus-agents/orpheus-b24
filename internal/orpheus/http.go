@@ -80,6 +80,14 @@ func Rejected(err error) bool {
 var serviceCode = regexp.MustCompile("^[a-z][a-z0-9_]{0,100}$")
 var errResponse = errors.New("inconsistent Orpheus response")
 
+// SafeCode never exposes raw harness output or credentials in a chat.
+func SafeCode(code string) string {
+	if serviceCode.MatchString(code) {
+		return code
+	}
+	return ""
+}
+
 func responseError(res *http.Response) error {
 	var problem api.ErrorResponse
 	code := "unexpected_response"

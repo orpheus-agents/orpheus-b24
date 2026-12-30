@@ -18,6 +18,7 @@ import (
 )
 
 type request struct {
+	Received    int64
 	Input       bitrix24.Input
 	Transferred bool
 }
@@ -422,10 +423,10 @@ func (s *state) finish(r api.Run, lang *localize.Catalog) string {
 	if r.Error != nil && (r.Error.Code == "context_lost" || r.Error.Code == "sandbox_lost") || r.StopReason != nil && *r.StopReason == "token_limit" {
 		s.dropSession()
 	}
-	if r.Status == api.RunStatusFailed {
-		return lang.Text("failed")
-	}
 	answer := s.answerText(r.FinalMessage)
+	if r.Status == api.RunStatusFailed {
+		return answer
+	}
 	if r.Status == api.RunStatusCancelled {
 		if r.StopReason != nil {
 			switch *r.StopReason {

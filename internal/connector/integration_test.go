@@ -62,6 +62,7 @@ bitrix24:
 allowed_chat_ids: [7]
 allowed_user_ids: [1,2]
 direct_messages: true
+send_commentary_messages: false
 files:
   service: bitrix24
 ---

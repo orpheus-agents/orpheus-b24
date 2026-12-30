@@ -35,6 +35,8 @@ type Files struct {
 }
 
 type Workflow struct {
+	MaxRuns      int      `yaml:"max_concurrent_runs" json:"-"`
+	Draining     bool     `yaml:"draining" json:"-"`
 	ID           string   `yaml:"id"`
 	Revision     string   `yaml:"revision"`
 	Bot          Bot      `yaml:"bitrix24"`
@@ -106,7 +108,7 @@ func parse(b []byte) (*Workflow, error) {
 		return nil, errors.New("expected YAML front matter and Markdown instructions (max 512 KiB)")
 	}
 	w := &Workflow{
-		Timeout: 3600, HookTimeout: 120, MaxTokens: 1_000_000,
+		Timeout: 3600, HookTimeout: 120, MaxTokens: 100_000_000, MaxRuns: 10, Commentary: true,
 		Files:        Files{MaxFile: 10 << 20, MaxBatch: 20 << 20, MaxCount: 5},
 		Instructions: strings.TrimSpace(body),
 	}
@@ -124,7 +126,7 @@ func parse(b []byte) (*Workflow, error) {
 	if w.Bot.ID <= 0 || !env.MatchString(w.Bot.WebhookEnv) || !env.MatchString(w.Bot.TokenEnv) || w.Bot.TokenEnv == w.Bot.WebhookEnv {
 		return nil, errors.New("invalid bot configuration")
 	}
-	if w.Timeout < 1 || w.Timeout > 2147483647 || w.MaxTokens < 1 || w.HookTimeout < 1 || w.HookTimeout > 2147483647 {
+	if w.MaxRuns < 1 || w.Timeout < 1 || w.Timeout > 2147483647 || w.MaxTokens < 1 || w.HookTimeout < 1 || w.HookTimeout > 2147483647 {
 		return nil, errors.New("invalid execution limits")
 	}
 	if w.Files.MaxCount < 1 || w.Files.MaxCount > 100 || w.Files.MaxFile < 1 || w.Files.MaxBatch < w.Files.MaxFile || w.Files.MaxBatch > 100<<20 {

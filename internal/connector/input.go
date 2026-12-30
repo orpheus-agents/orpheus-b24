@@ -3,6 +3,7 @@ package connector
 import (
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/orpheus-agents/orpheus-b24/internal/bitrix24"
 )
@@ -81,7 +82,7 @@ func (x *change) applyInput(m bitrix24.Input) error {
 			return nil
 		}
 	}
-	s.Queue = append(s.Queue, request{Input: m})
+	s.Queue = append(s.Queue, request{Input: m, Received: time.Now().UnixMilli()})
 	if s.Pending == nil && s.Cancel == nil {
 		x.wakeForWork()
 	}

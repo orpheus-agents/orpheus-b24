@@ -141,10 +141,9 @@ func (x *change) emit(kind, body string, reply int64) error {
 }
 
 func (x *change) enqueue(kind, body string, reply, command, author int64) error {
-	if kind == "answer" {
-		if err := x.clearProgress(); err != nil {
-			return err
-		}
+	var mid *uuid.UUID
+	if kind == "progress" && x.s.LastProgress != uuid.Nil {
+		mid = &x.s.LastProgress
 	}
 	var previous *int64
 	for _, part := range bitrix24.Parts(body) {
@@ -155,7 +154,7 @@ func (x *change) enqueue(kind, body string, reply, command, author int64) error 
 		seq, err := x.tx.EnqueuePart(x.ctx, db.EnqueuePartParams{
 			Source: x.c.source, Dialog: x.s.key(), Generation: x.s.Generation, Kind: kind,
 			Body: part, ReplyID: reply, CommandID: command, Requester: author,
-			PreviousSeq: previous, TurnNo: x.s.Turn, TemplateID: templateID,
+			PreviousSeq: previous, TurnNo: x.s.Turn, TemplateID: templateID, AgentMessageID: mid,
 		})
 		if err != nil {
 			return err
@@ -308,52 +307,58 @@ func (c *Connector) recover(ctx context.Context) error {
 	if count > 0 {
 		slog.Warn("interrupted publications", "count", count)
 	}
-	ids, err := q.ListDialogs(ctx, c.source)
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if err = c.update(ctx, id, func(x *change) error {
-			s := &x.s
-			// A public /id receipt has no agent session.
-			if s.Workflow == "" {
-				return nil
-			}
-			w := c.Routes.Chat(s.Dialog)
-			if w == nil || w.ID != s.Workflow {
-				s.stop(true)
-				x.wake(0)
-				return x.clear()
-			}
-			if !w.Commentary {
-				if err := x.clearProgress(); err != nil {
-					return err
-				}
-			}
-			// Queued requests retain the sender, even in a shared chat.
-			revoked := func(m bitrix24.Input) bool { return c.Routes.Resolve(m.Dialog, m.Author) != w }
-			s.Queue = slices.DeleteFunc(s.Queue, func(r request) bool { return revoked(r.Input) })
-			s.Follow = slices.DeleteFunc(s.Follow, func(f follow) bool { return revoked(f.Request.Input) })
-			// Acknowledgement permits a receipt lookup, never transfer to a different workflow revision.
-			for i := range s.Follow {
-				if s.Follow[i].Version != w.Version {
-					s.Follow[i].ReceiptOnly = true
-				}
-			}
-			if p := s.Pending; p != nil {
-				if err := x.recoverPending(p, w.Version, revoked(p.Request.Input)); err != nil {
-					return err
-				}
-			}
-			if s.hasWork() || len(s.Follow) > 0 {
-				x.wakeForWork()
-			}
-			return nil
-		}); err != nil {
+	after := ""
+	for {
+		ids, err := q.ListDialogs(ctx, db.ListDialogsParams{Source: c.source, ID: after})
+		if err != nil {
 			return err
 		}
+		if len(ids) == 0 {
+			return nil
+		}
+		after = ids[len(ids)-1]
+		for _, id := range ids {
+			if err = c.update(ctx, id, func(x *change) error {
+				s := &x.s
+				// A public /id receipt has no agent session.
+				if s.Workflow == "" {
+					return nil
+				}
+				w := c.Routes.Chat(s.Dialog)
+				if w == nil || w.ID != s.Workflow {
+					s.stop(true)
+					x.wake(0)
+					return x.clear()
+				}
+				if !w.Commentary {
+					if err := x.clearProgress(); err != nil {
+						return err
+					}
+				}
+				// Queued requests retain the sender, even in a shared chat.
+				revoked := func(m bitrix24.Input) bool { return c.Routes.Resolve(m.Dialog, m.Author) != w }
+				s.Queue = slices.DeleteFunc(s.Queue, func(r request) bool { return revoked(r.Input) })
+				s.Follow = slices.DeleteFunc(s.Follow, func(f follow) bool { return revoked(f.Request.Input) })
+				// Acknowledgement permits a receipt lookup, never transfer to a different workflow revision.
+				for i := range s.Follow {
+					if s.Follow[i].Version != w.Version {
+						s.Follow[i].ReceiptOnly = true
+					}
+				}
+				if p := s.Pending; p != nil {
+					if err := x.recoverPending(p, w.Version, revoked(p.Request.Input)); err != nil {
+						return err
+					}
+				}
+				if s.hasWork() || len(s.Follow) > 0 {
+					x.wakeForWork()
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
 	}
-	return nil
 }
 
 func (x *change) recoverPending(p *submission, version string, revoked bool) error {

@@ -48,7 +48,7 @@ func TestMigrationRoundTrip(t *testing.T) {
 		direction string
 		version   int
 	}{
-		{"up", 1}, {"up", 1}, {"down", 0}, {"up", 1},
+		{"up", 2}, {"up", 2}, {"down", 1}, {"down", 0}, {"up", 2},
 	} {
 		if err := Run(ctx, db, step.direction); err != nil {
 			t.Fatal(step.direction, err)

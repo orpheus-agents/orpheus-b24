@@ -256,7 +256,7 @@ func TestLiveStreamAllowsSecondAuthor(t *testing.T) {
 	case <-clarified:
 	}
 	must(t, c.ingest(ctx, 3, bitrix24.Page{NextOffset: 5, Events: []bitrix24.Event{fromUser(3, 3, "stop"), fromUser(4, 2, "status")}}))
-	for _, want := range []string{"37 / 1000000", "shared result"} {
+	for _, want := range []string{"37 / 100000000", "shared result"} {
 		select {
 		case <-ctx.Done():
 			t.Fatal("missing", want)
@@ -457,7 +457,7 @@ func TestStatusKeepsOriginalLimitAcrossReload(t *testing.T) {
 	must(t, c.ingest(ctx, 2, bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{command(2, "status")}}))
 	ok, err := c.dispatch(ctx)
 	must(t, err)
-	if !ok || !strings.Contains((<-b.sent).Text, "1200 / 1000000") {
+	if !ok || !strings.Contains((<-b.sent).Text, "1200 / 100000000") {
 		t.Fatal("current session inherited a future limit")
 	}
 }
@@ -493,7 +493,7 @@ func TestFinalUsageSurvivesUnavailableSnapshot(t *testing.T) {
 	readRun(t, c)
 	must(t, c.recover(ctx))
 	must(t, c.ingest(ctx, 2, bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{command(2, "status")}}))
-	for _, want := range []string{"completed", "1846 / 1000000"} {
+	for _, want := range []string{"completed", "1846 / 100000000"} {
 		ok, err := c.dispatch(ctx)
 		must(t, err)
 		if !ok || !strings.Contains((<-b.sent).Text, want) {
@@ -1125,7 +1125,7 @@ func TestUsageAfterDisconnect(t *testing.T) {
 	}))
 	readRun(t, c)
 	must(t, c.ingest(ctx, 3, bitrix24.Page{NextOffset: 4, Events: []bitrix24.Event{command(3, "status")}}))
-	for _, want := range []string{"first answer", "second answer", "1946 / 1000000"} {
+	for _, want := range []string{"first answer", "second answer", "1946 / 100000000"} {
 		sent, err := c.dispatch(ctx)
 		must(t, err)
 		if !sent || !strings.Contains((<-b.sent).Text, want) {
@@ -1161,7 +1161,7 @@ func TestUsageRecoveredBeforeNextRequest(t *testing.T) {
 	must(t, c.observe(ctx, sub))
 	must(t, c.recover(ctx))
 	must(t, c.ingest(ctx, 2, bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{command(2, "status")}}))
-	for _, want := range []string{"done", "1846 / 1000000"} {
+	for _, want := range []string{"done", "1846 / 100000000"} {
 		sent, err := c.dispatch(ctx)
 		must(t, err)
 		if !sent || !strings.Contains((<-b.sent).Text, want) {

@@ -23,7 +23,7 @@
   "files_failed": "Could not prepare the attachments.",
   "request_failed": "Could not prepare the request for Orpheus.",
   "too_large": "The request exceeds the Orpheus size limit. Shorten your message.",
-  "failed": "Orpheus could not finish this task. Check the run in the web interface.",
+  "failed": "Orpheus could not finish this task{{if .Code}} ({{.Code}}){{end}}. Check the run in the web interface.",
   "timeout": "The task timed out.{{if .Answer}}\n\nPartial result\n{{.Answer}}{{end}}",
   "budget": "Token limit reached. The next request will start a new session.{{if .Answer}}\n\nPartial result\n{{.Answer}}{{end}}",
   "cancelled": "Task cancelled.",
