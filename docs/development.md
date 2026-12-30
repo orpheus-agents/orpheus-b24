@@ -25,8 +25,9 @@ Follow the [review process](../AGENTS.md#development-workflow) for each pull req
 ## PostgreSQL
 
 Edit queries in `internal/store/queries/`. Run `make generate` and commit
-the sqlc output in `internal/store/db/`. `make check` regenerates the
-bindings in a temporary directory and fails on a diff.
+the sqlc output in `internal/store/db/`. Generation removes obsolete sqlc
+files only after it succeeds. `make check` regenerates the bindings in a
+temporary directory and fails on a diff.
 
 Add numbered Goose migrations in `migrations/`. Test both directions
 with `make test` on disposable PostgreSQL. See [migration rules](../AGENTS.md#database-and-migrations).

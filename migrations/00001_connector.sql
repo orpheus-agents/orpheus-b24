@@ -3,6 +3,10 @@
 -- would block writers before PostgreSQL checks the index name.
 -- +goose StatementBegin
 DO $$
+DECLARE
+    delivery_sequence regclass;
+    highest_id bigint;
+    next_id numeric;
 BEGIN
     -- A dedicated database is fresh only if no schema has connector tables.
     IF NOT EXISTS (
@@ -56,6 +60,8 @@ BEGIN
         RAISE EXCEPTION 'incomplete v0.1.0 connector schema' USING ERRCODE = 'B2401';
     END IF;
 
+    delivery_sequence := pg_get_serial_sequence('b24_outbox', 'seq')::regclass;
+
     -- Match runtime types and nullability. Check defaults for columns
     -- omitted by EnsureSource and EnqueuePart, including the owned sequence.
     IF EXISTS (
@@ -68,7 +74,7 @@ BEGIN
             ('b24_dialogs', 'state',        'jsonb',       true,  NULL),
             ('b24_dialogs', 'due',          'timestamptz', false, NULL),
             ('b24_outbox',  'seq',          'bigint',      true,  format('nextval(%L::regclass)',
-                pg_get_serial_sequence('b24_outbox', 'seq')::regclass::text)),
+                delivery_sequence::text)),
             ('b24_outbox',  'source',       'text',        true,  NULL),
             ('b24_outbox',  'dialog',       'text',        true,  NULL),
             ('b24_outbox',  'generation',   'bigint',      true,  NULL),
@@ -94,6 +100,19 @@ BEGIN
               AND a.atttypmod = -1 AND a.attnotnull = required.nonnull
               AND (required.expected IS NULL OR pg_get_expr(d.adbin, d.adrelid) = required.expected)
         )
+    ) THEN
+        RAISE EXCEPTION 'incomplete v0.1.0 connector schema' USING ERRCODE = 'B2401';
+    END IF;
+
+    -- Read committed IDs first. Concurrent inserts can only move the
+    -- ascending, uncached sequence forward. Never consume a delivery ID.
+    SELECT max(seq) INTO highest_id FROM b24_outbox;
+    EXECUTE format('SELECT last_value::numeric + is_called::int FROM %s', delivery_sequence)
+        INTO next_id;
+    IF next_id <= highest_id OR NOT EXISTS (
+        SELECT FROM pg_sequence
+        WHERE seqrelid = delivery_sequence AND seqincrement = 1 AND seqcache = 1
+          AND NOT seqcycle AND next_id <= seqmax
     ) THEN
         RAISE EXCEPTION 'incomplete v0.1.0 connector schema' USING ERRCODE = 'B2401';
     END IF;

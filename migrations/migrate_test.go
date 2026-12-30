@@ -117,6 +117,10 @@ func TestIncompleteBaseline(t *testing.T) {
 		"ALTER TABLE b24_outbox ALTER COLUMN seq DROP DEFAULT",
 		"ALTER TABLE b24_outbox ALTER COLUMN seq SET DEFAULT 1",
 		"ALTER SEQUENCE b24_outbox_seq_seq OWNED BY NONE",
+		"ALTER SEQUENCE b24_outbox_seq_seq CACHE 4",
+		"ALTER SEQUENCE b24_outbox_seq_seq CYCLE",
+		"ALTER SEQUENCE b24_outbox_seq_seq INCREMENT BY 2",
+		"SELECT setval('b24_outbox_seq_seq', 9223372036854775807, true)",
 		"ALTER TABLE b24_outbox ALTER COLUMN status SET DEFAULT 'sent'",
 		"CREATE SEQUENCE other_seq; ALTER TABLE b24_outbox ALTER COLUMN seq SET DEFAULT nextval('other_seq')",
 		"ALTER TABLE b24_outbox ALTER COLUMN status DROP DEFAULT",
@@ -236,5 +240,42 @@ func TestUpgradeFromV010(t *testing.T) {
 		if err != nil || !preserved {
 			t.Fatal("lost unversioned data or incorrect migration history", err)
 		}
+	}
+}
+
+func TestRestoredDeliverySequence(t *testing.T) {
+	db := testPool(t)
+	installV010(t, db)
+	ctx := t.Context()
+	if _, err := db.Exec(ctx, `
+		INSERT INTO b24_sources(source) VALUES ('bot');
+		INSERT INTO b24_dialogs(source,id,state) VALUES ('bot','chat','{}');
+		INSERT INTO b24_outbox(seq,source,dialog,generation,kind,body,reply_id,command_id)
+		VALUES (41,'bot','chat',0,'answer','restored',1,0)`); err != nil {
+		t.Fatal(err)
+	}
+	requireRejectedBaseline(t, db)
+	var last int64
+	var called bool
+	err := db.QueryRow(ctx, "SELECT last_value, is_called FROM b24_outbox_seq_seq").Scan(&last, &called)
+	if err != nil || last != 1 || called {
+		t.Fatalf("sequence changed: last=%d called=%t err=%v", last, called, err)
+	}
+	// The same last_value refers to different next IDs before and after a call.
+	if _, err := db.Exec(ctx, "SELECT setval('b24_outbox_seq_seq', 41, false)"); err != nil {
+		t.Fatal(err)
+	}
+	requireRejectedBaseline(t, db)
+	if _, err := db.Exec(ctx, "SELECT setval('b24_outbox_seq_seq', 41, true)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(ctx, db, "up"); err != nil {
+		t.Fatal(err)
+	}
+	var next int64
+	err = db.QueryRow(ctx, `INSERT INTO b24_outbox(source,dialog,generation,kind,body,reply_id,command_id)
+		VALUES ('bot','chat',0,'answer','new',2,0) RETURNING seq`).Scan(&next)
+	if err != nil || next != 42 {
+		t.Fatalf("next delivery ID=%d, err=%v", next, err)
 	}
 }

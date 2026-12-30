@@ -46,8 +46,10 @@ The source and dialog inserts use `ON CONFLICT DO NOTHING` without a
 target. Neither table can have a deferrable unique or exclusion constraint,
 even if its primary key is immediate.
 Restore any missing defaults. The default for `b24_outbox.seq` must call
-`nextval` on the sequence owned by that column. Check its current value
-against existing delivery IDs before resuming writes.
+`nextval` on the sequence owned by that column. Keep the original
+increment and cache size of 1, with cycling disabled. When restoring
+explicit IDs, stop writers and ensure the next ID exceeds the highest
+restored ID before retrying the migration. Never rewind the sequence.
 For a missing index, use its original
 definition with `CREATE INDEX CONCURRENTLY`. For an invalid index, use
 `REINDEX INDEX CONCURRENTLY`. Run each repair outside a transaction,

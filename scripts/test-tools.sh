@@ -48,6 +48,22 @@ grep -q 'probe.sql.go' log
 make generate
 make generate-check
 test "$(stat -c %u internal/store/db/probe.sql.go)" = "$(id -u)"
+mv internal/store/queries/probe.sql internal/store/queries/renamed.sql
+make generate
+test ! -e internal/store/db/probe.sql.go
+test -f internal/store/db/renamed.sql.go
+make generate-check
+cp -R internal/store/db previous
+echo 'invalid SQL' > internal/store/queries/renamed.sql
+if make generate >log 2>&1; then
+  echo 'Invalid SQL passed generation' >&2
+  exit 1
+fi
+diff -ru previous internal/store/db
+rm internal/store/queries/renamed.sql
+make generate
+test ! -e internal/store/db/renamed.sql.go
+make generate-check
 printf '%s\n' 'FROM alpine:3.22' 'USER root' > Dockerfile
 if make trivy >log 2>&1; then
   echo 'Trivy accepted a container running as root' >&2
