@@ -75,7 +75,9 @@ and are discarded if the preceding part ends as `failed` or `unknown`.
 A slow database write retries the receipt without sending the message again.
 When a progress update becomes a final answer with identical ID and text,
 the connector reuses its delivery. A failed run still delivers the available
-answer. A separate failure notice with a safe error code stays out of history.
+answer. A separate notice explains known errors in the configured language
+and includes the error code when valid. Internal error details stay out of
+the chat and the notice stays out of history.
 
 ## Sessions and cancellation
 

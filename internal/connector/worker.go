@@ -10,7 +10,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-b24/internal/bitrix24"
-	"github.com/orpheus-agents/orpheus-b24/internal/localize"
 	"github.com/orpheus-agents/orpheus-b24/internal/orpheus"
 	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
 	api "github.com/orpheus-agents/orpheus/client"
@@ -151,7 +150,7 @@ func (c *Connector) submit(ctx context.Context, id string, p submission) error {
 			return nil
 		}
 		slog.Warn("Orpheus rejected request", "code", e.Code, "operation", p.Op.Key)
-		return x.emit("notice", c.messages.Format("rejected", localize.Data{Code: e.Code}), 0)
+		return x.emit("notice", c.messages.Failure("rejected", e.Code), 0)
 	})
 }
 
@@ -400,7 +399,7 @@ func (x *change) complete(r api.Run) error {
 		if r.Error != nil {
 			code = orpheus.SafeCode(r.Error.Code)
 		}
-		return x.emit("notice", x.c.messages.Format("failed", localize.Data{Code: code}), reply)
+		return x.emit("notice", x.c.messages.Failure("failed", code), reply)
 	}
 	return nil
 }

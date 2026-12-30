@@ -42,6 +42,15 @@ func TestCatalogs(t *testing.T) {
 				t.Fatal(k)
 			}
 		}
+		for _, code := range []string{"validation_error", "unknown_profile", "unknown_template", "unknown_service", "unauthorized", "credentials_unavailable", "context_lost", "sandbox_lost", "sandbox_provision_timeout", "environment_unavailable", "hook_timeout", "hook_failed", "harness_failed"} {
+			got := c.Failure("failed", code)
+			if !strings.Contains(got, code) || got == c.Format("failed", Data{Code: code}) {
+				t.Fatal(lang, code, got)
+			}
+		}
+		if c.Failure("failed", "") != c.Text("failed") || c.Failure("rejected", "other") != c.Format("rejected", Data{Code: "other"}) {
+			t.Fatal("unexpected fallback", lang)
+		}
 		if !strings.Contains(c.Format("status", sample), "59 / 100") || strings.Contains(c.Format("status", Data{Status: c.Text("idle")}), "\n") {
 			t.Fatal("usage visibility")
 		}
