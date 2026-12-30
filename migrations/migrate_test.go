@@ -2,6 +2,7 @@ package migrations
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -89,7 +90,7 @@ func TestIncompleteBaseline(t *testing.T) {
 	if _, err := db.Exec(ctx, "DROP INDEX b24_pending"); err != nil {
 		t.Fatal(err)
 	}
-	if err := Run(ctx, db, "up"); err == nil || !strings.Contains(err.Error(), "incomplete v0.1.0") {
+	if err := Run(ctx, db, "up"); !errors.Is(err, ErrIncompleteBaseline) {
 		t.Fatalf("expected incomplete schema error, got %v", err)
 	}
 }

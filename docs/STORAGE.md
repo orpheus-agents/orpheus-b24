@@ -23,11 +23,19 @@ and records each applied version in `goose_db_version`.
 When upgrading from v0.1.0, update the Compose file and image together.
 Keep the database volume. The first migration uses the existing tables,
 including pending deliveries and their delivery IDs. It reuses all six
-secondary indexes without blocking writes. If an index is missing or
-invalid, restore it concurrently before retrying the upgrade.
+secondary indexes without blocking writes.
 
 **Running `migrate down` rolls back one version. Reverting the first
 migration drops all three connector tables and their data.**
+
+### Repair the baseline
+
+If `migrate up` reports `incomplete v0.1.0 connector schema`, check the
+three tables and six secondary indexes against the [v0.1.0 schema](../migrations/testdata/v0.1.0.sql).
+Recover missing tables from a backup. For a missing index, use its original
+definition with `CREATE INDEX CONCURRENTLY`. For an invalid index, use
+`REINDEX INDEX CONCURRENTLY`. Run each repair outside a transaction,
+then retry `migrate up`. Do not roll back the baseline to repair an index.
 
 ## Polling recovery
 

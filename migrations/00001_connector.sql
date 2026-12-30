@@ -18,7 +18,7 @@ BEGIN
                 'b24_pending', 'b24_replies', 'b24_outbox_age', 'b24_outbox_dependency'))
         )
     ) <> 6 THEN
-        RAISE EXCEPTION 'incomplete v0.1.0 connector schema';
+        RAISE EXCEPTION 'incomplete v0.1.0 connector schema' USING ERRCODE = 'B2401';
     END IF;
 END $$;
 -- +goose StatementEnd
