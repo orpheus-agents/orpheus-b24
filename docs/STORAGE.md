@@ -20,40 +20,12 @@ Use a dedicated PostgreSQL database. Compose runs `migrate up` before the
 connector starts. Goose serializes migrations with a PostgreSQL session lock
 and records each applied version in `goose_db_version`.
 
-When upgrading from v0.1.0, update the Compose file and image together.
-Keep the database volume. The first migration uses the existing tables,
-including pending deliveries and their delivery IDs. It reuses all six
-secondary indexes without blocking writes.
+The initial migration creates an empty schema. For unversioned v0.1.0
+installations, run the v0.2.0 migration first. Existing versioned databases
+skip the initial migration.
 
 **Running `migrate down` rolls back one version. Reverting the first
 migration drops all three connector tables and their data.**
-
-### Repair the baseline
-
-If `migrate up` reports `incomplete v0.1.0 connector schema`, check
-`SHOW search_path` and `SELECT current_schema()`. Put the schema containing
-all three connector tables first on the search path for both migration
-and runtime connections. The migration checks the entire database before
-creating tables, even when the previous schema is absent from the search path.
-
-Compare column types, nullability, defaults and indexes with the
-[v0.1.0 schema](../migrations/testdata/v0.1.0.sql).
-Recover missing tables or columns and their data from a backup.
-Check that `b24_sources(source)`, `b24_dialogs(source, id)` and
-`b24_outbox(seq)` have non-null keys with immediate uniqueness across
-all rows. Resolve duplicates before restoring a missing unique index.
-The source and dialog inserts use `ON CONFLICT DO NOTHING` without a
-target. Neither table can have a deferrable unique or exclusion constraint,
-even if its primary key is immediate.
-Restore any missing defaults. The default for `b24_outbox.seq` must call
-`nextval` on the sequence owned by that column. Keep the original
-increment and cache size of 1, with cycling disabled. When restoring
-explicit IDs, stop writers and ensure the next ID exceeds the highest
-restored ID before retrying the migration. Never rewind the sequence.
-For a missing index, use its original
-definition with `CREATE INDEX CONCURRENTLY`. For an invalid index, use
-`REINDEX INDEX CONCURRENTLY`. Run each repair outside a transaction,
-then retry `migrate up`. Do not roll back the baseline to repair an index.
 
 ## Polling recovery
 

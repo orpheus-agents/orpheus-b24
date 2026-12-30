@@ -36,20 +36,6 @@ done
 docker cp "$prefix-api:/tmp/cert.pem" "$tmp/cert.pem"
 chmod 0644 "$tmp/cert.pem"
 dsn='postgres://postgres:mock@b24-db:5432/postgres?sslmode=disable'
-# Verify the CLI explains a rejected upgrade without printing the DSN.
-docker exec "$prefix-db" createdb -U postgres legacy
-docker exec -i "$prefix-db" psql -X -v ON_ERROR_STOP=1 -U postgres -d legacy < migrations/testdata/v0.1.0.sql >/dev/null
-docker exec "$prefix-db" psql -X -U postgres -d legacy -c 'DROP INDEX b24_pending' >/dev/null
-legacy='postgres://postgres:mock@b24-db:5432/legacy?sslmode=disable'
-if docker run --rm --network "$prefix" -e DATABASE_URL="$legacy" "$image" migrate up >"$tmp/upgrade" 2>&1; then
-  echo "Accepted an incomplete baseline" >&2
-  exit 1
-fi
-grep -q 'incomplete v0.1.0 connector schema.*docs/STORAGE.md#repair-the-baseline' "$tmp/upgrade"
-if grep -Eq 'postgres:|mock|b24-db' "$tmp/upgrade"; then
-  echo "Migration diagnostic exposed connection details" >&2
-  exit 1
-fi
 docker run --rm --network "$prefix" -e DATABASE_URL="$dsn" "$image" migrate up
 set -- --network "$prefix" -v "$tmp/assistant.md:/workflows/assistant.md:ro" \
   -v "$tmp/cert.pem:/cert.pem:ro" -e SSL_CERT_FILE=/cert.pem \

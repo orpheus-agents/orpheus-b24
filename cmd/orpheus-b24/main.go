@@ -41,9 +41,6 @@ func run(ctx context.Context, args []string) error {
 		}
 		defer db.Close()
 		err = migrations.Run(ctx, db, args[1])
-		if errors.Is(err, migrations.ErrIncompleteBaseline) {
-			return migrations.ErrIncompleteBaseline
-		}
 		if err != nil {
 			return errors.New("migration failed")
 		}
