@@ -79,13 +79,15 @@ type submission struct {
 }
 
 type follow struct {
-	MessageID uuid.UUID
-	Request   request
-	Op        orpheus.Operation
-	Delivery  api.MessageDeliveryStatus
-	Reason    string
-	Withdrawn bool
-	Checked   bool
+	MessageID      uuid.UUID
+	Request        request
+	Op             orpheus.Operation
+	Delivery       api.MessageDeliveryStatus
+	Reason         string
+	ReceiptOnly    bool
+	LookupAttempts int
+	Withdrawn      bool
+	Checked        bool
 }
 
 func confirmed(m api.Message) bool {
@@ -181,10 +183,10 @@ func (s *state) remember(rec record) {
 func (s *state) key() string { return s.Workflow + "/" + s.Dialog }
 
 // Keep the original key for stream and history receipts, never for a new POST.
-func (s *state) withdrawClarification(p *submission) {
+func (s *state) trackReceipt(p *submission) {
 	op := p.Op
 	op.Body = nil
-	s.Follow = append(s.Follow, follow{Op: op, Request: p.Request, Withdrawn: true})
+	s.Follow = append(s.Follow, follow{Op: op, Request: p.Request, ReceiptOnly: true})
 }
 
 func (s *state) stop(reset bool) {
@@ -203,11 +205,11 @@ func (s *state) stop(reset bool) {
 	} else {
 		// Keep receipts for history only. A stopped clarification must
 		// never become a new task, even if its POST is still in flight.
+		if p := s.Pending; p != nil && !p.Unsent && p.Op.RunID != uuid.Nil {
+			s.trackReceipt(p)
+		}
 		for i := range s.Follow {
 			s.Follow[i].Withdrawn = true
-		}
-		if p := s.Pending; p != nil && !p.Unsent && p.Op.RunID != uuid.Nil {
-			s.withdrawClarification(p)
 		}
 	}
 	// Keep only a run creation awaiting acceptance. A clarification targets

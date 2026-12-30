@@ -63,7 +63,7 @@ func (x *change) applyInput(m bitrix24.Input) error {
 		}
 		// Dropping the front of the queue may unblock a follow-up.
 		if i == 0 && len(s.Queue) > 0 && s.Pending == nil && s.Cancel == nil {
-			x.wake(0)
+			x.wakeForWork()
 		}
 		return nil
 	}
@@ -83,7 +83,7 @@ func (x *change) applyInput(m bitrix24.Input) error {
 	}
 	s.Queue = append(s.Queue, request{Input: m})
 	if s.Pending == nil && s.Cancel == nil {
-		x.wake(0)
+		x.wakeForWork()
 	}
 	return nil
 }

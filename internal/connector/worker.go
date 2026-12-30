@@ -275,7 +275,7 @@ func (c *Connector) verify(ctx context.Context, id string, f follow) error {
 	var lookupErr error
 	if f.Delivery == "" {
 		lookup := ctx
-		if f.Withdrawn {
+		if f.Withdrawn || f.ReceiptOnly {
 			var cancel context.CancelFunc
 			lookup, cancel = context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
@@ -287,13 +287,21 @@ func (c *Connector) verify(ctx context.Context, id string, f follow) error {
 		if len(s.Follow) == 0 || s.Follow[0].Op.Key != f.Op.Key {
 			return nil
 		}
-		// After /stop, history is best effort. Retry once while idle.
-		retry := !s.Follow[0].Withdrawn || !f.Checked && len(s.Queue) == 0
-		if retry && lookupErr != nil && !orpheus.Rejected(lookupErr) {
-			return lookupErr
+		// A revision change still needs the old receipt before rebuilding history.
+		current := &s.Follow[0]
+		if lookupErr != nil && !orpheus.Rejected(lookupErr) {
+			switch {
+			case current.ReceiptOnly && !current.Withdrawn:
+				current.LookupAttempts++
+				x.wake(time.Second << min(current.LookupAttempts, 6))
+				return nil
+			case !current.Withdrawn || !f.Checked && len(s.Queue) == 0:
+				// Explicit /stop allows only one retry while idle.
+				return lookupErr
+			}
 		}
 		// /stop can arrive while the history lookup is running.
-		f = s.Follow[0]
+		f = *current
 		s.Follow = s.Follow[1:]
 		x.wake(0)
 		if m != nil && confirmed(*m) && (f.MessageID == uuid.Nil || m.ID == f.MessageID) {
@@ -303,7 +311,7 @@ func (c *Connector) verify(ctx context.Context, id string, f follow) error {
 			s.rememberRequest(f.Request.Input)
 			return nil
 		}
-		if f.Withdrawn {
+		if f.Withdrawn || f.ReceiptOnly {
 			return nil
 		}
 		if f.Delivery == api.MessageDeliveryStatusRejected && f.Reason == "run_finished_before_delivery" && s.Status == api.RunStatusCompleted && !s.Stopped && !f.Request.Transferred {

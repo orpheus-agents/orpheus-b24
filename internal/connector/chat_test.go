@@ -823,21 +823,31 @@ func TestMissingSessionDuringClarification(t *testing.T) {
 }
 
 func TestReloadInFlightClarification(t *testing.T) {
-	for _, tc := range []string{"stream", "history", "rejected", "revoked"} {
+	for _, tc := range []string{"stream", "history", "history-retry", "rejected", "revoked"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := t.Context()
 			sid, rid, mid := uuid.New(), uuid.New(), uuid.New()
-			var posts atomic.Int32
+			var posts, lookups atomic.Int32
+			var postedKey atomic.Value
+			history := strings.HasPrefix(tc, "history")
 			var key string
 			c, _ := fixture(t, func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/messages"):
+					postedKey.Store(r.Header.Get("Idempotency-Key"))
 					if posts.Add(1) != 1 {
 						t.Error("reposted the clarification")
 					}
 					// Orpheus accepted the clarification but the response was lost.
 					w.WriteHeader(http.StatusAccepted)
-				case tc == "history" && strings.HasSuffix(r.URL.Path, "/history"):
+				case history && r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/history"):
+					if r.URL.Query().Get("message_external_key") != postedKey.Load() || r.URL.Query().Get("run_id") != rid.String() {
+						t.Error("lookup did not use the original clarification identity")
+					}
+					if lookups.Add(1) == 1 && tc == "history-retry" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
 					_, _ = fmt.Fprintf(w, `{"items":[{"type":"message","message":{"id":%q,"session_id":%q,"run_id":%q,"role":"user","delivery_status":"delivered","external_key":%q}}],"next_cursor":null}`, mid.String(), sid.String(), rid.String(), r.URL.Query().Get("message_external_key"))
 				default:
 					t.Error("unexpected request", r.URL.Path)
@@ -860,7 +870,7 @@ func TestReloadInFlightClarification(t *testing.T) {
 				c.Routes = loadRoutes(t, "allowed_user_ids: [1,2]", "allowed_user_ids: [1]", `revision: "1"`, `revision: "2"`)
 			}
 			must(t, c.recover(ctx))
-			if tc != "history" {
+			if !history {
 				m := api.Message{ID: mid, SessionID: sid, RunID: rid, Role: api.User, ExternalKey: &key, DeliveryStatus: new(api.MessageDeliveryStatusDelivered)}
 				if tc == "rejected" {
 					m.DeliveryStatus = new(api.MessageDeliveryStatusRejected)
@@ -877,6 +887,28 @@ func TestReloadInFlightClarification(t *testing.T) {
 				t.Fatal("missing answer")
 			}
 			must(t, c.recover(ctx))
+			if tc == "history-retry" {
+				must(t, c.step(ctx, first))
+				var due time.Time
+				must(t, c.update(ctx, first, func(x *change) error {
+					if len(x.s.Follow) != 1 || x.s.Follow[0].Op.Key.String() != key || x.s.Pending != nil || len(x.s.Queue) != 1 {
+						t.Fatal("lost the receipt lookup or advanced the queue on HTTP 503")
+					}
+					if x.due == nil || !x.due.After(time.Now()) {
+						t.Fatal("receipt retry has no backoff")
+					}
+					due = *x.due
+					return nil
+				}))
+				must(t, c.recover(ctx))
+				must(t, c.ingest(ctx, 4, bitrix24.Page{NextOffset: 5, Events: []bitrix24.Event{event(4, 1, "later")}}))
+				must(t, c.update(ctx, first, func(x *change) error {
+					if x.due == nil || !x.due.Equal(due) || len(x.s.Queue) != 2 {
+						t.Fatal("restart or new input bypassed the receipt backoff")
+					}
+					return nil
+				}))
+			}
 			if tc != "revoked" {
 				must(t, c.step(ctx, first))
 			}
@@ -888,7 +920,10 @@ func TestReloadInFlightClarification(t *testing.T) {
 				}
 				var req api.CreateSession
 				must(t, json.Unmarshal(p.Op.Body, &req))
-				if tc == "stream" || tc == "history" {
+				if tc == "history-retry" && (lookups.Load() != 2 || len(x.s.Queue) != 1 || x.s.Queue[0].Input.ID != 4) {
+					t.Fatal("expected only the receipt lookup to be retried")
+				}
+				if tc == "stream" || history {
 					if len(req.Messages) != 4 || !strings.Contains(req.Messages[1].Text, "clarification") {
 						t.Fatal("missing delivered clarification in restored history")
 					}

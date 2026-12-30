@@ -32,12 +32,19 @@ After a disconnect, the connector checks the run over REST. A finished run expos
 
 If the session becomes inaccessible, the connector sends any result confirmed during `/stop` together with saved answer parts. Without a confirmed result, it warns the chat. The next request starts a fresh session with up to 64 history entries or 128 KiB, whichever limit comes first.
 
+If a workflow changes while a clarification is in flight, the connector
+checks delivery for senders who still have access. Once the old run ends,
+it looks up any missing receipt using the original idempotency key. A timeout
+or temporary error delays the lookup by 2 seconds, doubling up to 64 seconds.
+Only the lookup repeats. The connector never resubmits that clarification.
+Queued requests wait across restarts. After a successful lookup or permanent
+refusal, the replacement session includes only confirmed deliveries.
+
 - Restored requests and delivered clarifications keep the quoted text, original message ID and author ID. Quotes count toward the history limit. `/new` clears them with the rest of the conversation.
 - The connector combines answer messages in order. An update to the same message replaces that part. The final message appears only once.
 - Delivery receipts and usage can follow the completion event. After a disconnect, the connector reconnects once, then checks the event log. If both fail, it sends the completed answer and checks history for missing receipts. It accounts for late usage when the session resumes.
 - If Orpheus confirms a run finished before receiving a clarification, the connector queues the clarification once, ahead of later requests. A cancelled or failed run never triggers this transfer.
 - If the session disappears during a clarification, the connector keeps the original request and idempotency key until Orpheus confirms or rejects it.
-- If a workflow changes after a clarification was sent, the connector checks the original delivery receipt for users who still have access. It restores confirmed text in the next session without resubmitting the clarification.
 - If a run finishes before `/stop` takes effect, the connector reads the remaining events and sends the assembled answer once. `/new` drops queued replies in that chat, including `/id` requests made before access was granted. Bitrix24 may still deliver a message already submitted.
 - `/stop` preserves confirmed clarifications. If history is unavailable, the connector retries once while idle. It never resubmits withdrawn input.
 - A rejected cancellation triggers a warning. Check the original task in Orpheus before repeating it.

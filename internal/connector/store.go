@@ -71,6 +71,14 @@ func (c *Connector) load(ctx context.Context, tx pgx.Tx, id string) (*change, er
 
 func (x *change) wake(delay time.Duration) { at := time.Now().Add(delay); x.due = &at }
 
+// New input and restarts must not shorten a pending receipt's retry delay.
+func (x *change) wakeForWork() {
+	if x.due != nil && len(x.s.Follow) > 0 && x.s.Follow[0].LookupAttempts > 0 && !x.s.Follow[0].Withdrawn {
+		return
+	}
+	x.wake(0)
+}
+
 func (x *change) save() error {
 	b, err := json.Marshal(x.s)
 	if err != nil {
@@ -294,7 +302,7 @@ func (c *Connector) recover(ctx context.Context) error {
 				}
 			}
 			if s.hasWork() || len(s.Follow) > 0 {
-				x.wake(0)
+				x.wakeForWork()
 			}
 			return nil
 		}); err != nil {
@@ -317,7 +325,7 @@ func (x *change) recoverPending(p *submission, version string, revoked bool) err
 		}
 	case p.Op.RunID != uuid.Nil:
 		if !revoked {
-			s.withdrawClarification(p)
+			s.trackReceipt(p)
 		}
 	default:
 		// An unconfirmed run creation may already have succeeded.
