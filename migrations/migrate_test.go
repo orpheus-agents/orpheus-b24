@@ -83,15 +83,73 @@ func installV010(t *testing.T, db *pgxpool.Pool) {
 	}
 }
 
+func requireRejectedBaseline(t *testing.T, db *pgxpool.Pool) {
+	t.Helper()
+	ctx := t.Context()
+	if err := Run(ctx, db, "up"); !errors.Is(err, ErrIncompleteBaseline) {
+		t.Errorf("expected incomplete schema error, got %v", err)
+	}
+	var applied bool
+	if err := db.QueryRow(ctx, "SELECT EXISTS (SELECT FROM goose_db_version WHERE version_id=1 AND is_applied)").Scan(&applied); err != nil || applied {
+		t.Errorf("version 1 applied=%t, err=%v", applied, err)
+	}
+}
+
 func TestIncompleteBaseline(t *testing.T) {
+	for _, change := range []string{
+		"DROP INDEX b24_pending",
+		"ALTER TABLE b24_outbox DROP COLUMN template_id",
+		"ALTER TABLE b24_outbox DROP COLUMN turn_no",
+		"ALTER TABLE b24_sources DROP COLUMN next_offset",
+		"ALTER TABLE b24_dialogs DROP COLUMN state CASCADE",
+	} {
+		t.Run(change, func(t *testing.T) {
+			db := testPool(t)
+			installV010(t, db)
+			if _, err := db.Exec(t.Context(), change); err != nil {
+				t.Fatal(err)
+			}
+			requireRejectedBaseline(t, db)
+		})
+	}
+}
+
+func TestBaselineSearchPath(t *testing.T) {
+	ctx := t.Context()
 	db := testPool(t)
 	installV010(t, db)
-	ctx := t.Context()
-	if _, err := db.Exec(ctx, "DROP INDEX b24_pending"); err != nil {
+	if _, err := db.Exec(ctx, `
+		INSERT INTO b24_sources(source,next_offset) VALUES ('bot',41);
+		INSERT INTO b24_dialogs(source,id,state) VALUES ('bot','chat','{}');
+		INSERT INTO b24_outbox(source,dialog,generation,kind,body,reply_id,command_id)
+		VALUES ('bot','chat',0,'answer','pending',1,0)`); err != nil {
 		t.Fatal(err)
 	}
-	if err := Run(ctx, db, "up"); !errors.Is(err, ErrIncompleteBaseline) {
-		t.Fatalf("expected incomplete schema error, got %v", err)
+	empty := testPool(t)
+	cfg := empty.Config()
+	cfg.ConnConfig.RuntimeParams["search_path"] += "," + db.Config().ConnConfig.RuntimeParams["search_path"]
+	mixed, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mixed.Close()
+	requireRejectedBaseline(t, mixed)
+	var preserved bool
+	err = mixed.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM b24_sources JOIN b24_outbox USING (source)
+		WHERE source='bot' AND next_offset=41 AND body='pending' AND status='queued'
+	)`).Scan(&preserved)
+	if err != nil || !preserved {
+		t.Fatalf("legacy cursor or pending delivery hidden: %v", err)
+	}
+	for _, name := range []string{"b24_sources", "b24_dialogs", "b24_outbox"} {
+		var shadowed bool
+		if err := empty.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", name).Scan(&shadowed); err != nil || shadowed {
+			t.Fatalf("shadow table %s created=%t, err=%v", name, shadowed, err)
+		}
+	}
+	if err := Run(ctx, db, "up"); err != nil {
+		t.Fatalf("retry with corrected search path: %v", err)
 	}
 }
 

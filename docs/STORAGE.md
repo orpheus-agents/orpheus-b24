@@ -30,9 +30,16 @@ migration drops all three connector tables and their data.**
 
 ### Repair the baseline
 
-If `migrate up` reports `incomplete v0.1.0 connector schema`, check the
-three tables and six secondary indexes against the [v0.1.0 schema](../migrations/testdata/v0.1.0.sql).
-Recover missing tables from a backup. For a missing index, use its original
+If `migrate up` reports `incomplete v0.1.0 connector schema`, check
+`SHOW search_path` and `SELECT current_schema()`. Put the schema containing
+all three connector tables first on the search path for both migration
+and runtime connections. The upgrade rejects tables in later schemas to
+avoid hiding the saved offset and pending deliveries behind empty tables.
+
+Compare the tables, columns and six secondary indexes with the
+[v0.1.0 schema](../migrations/testdata/v0.1.0.sql).
+Recover missing tables or columns and their data from a backup.
+For a missing index, use its original
 definition with `CREATE INDEX CONCURRENTLY`. For an invalid index, use
 `REINDEX INDEX CONCURRENTLY`. Run each repair outside a transaction,
 then retry `migrate up`. Do not roll back the baseline to repair an index.

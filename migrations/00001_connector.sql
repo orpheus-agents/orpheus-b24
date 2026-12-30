@@ -9,7 +9,26 @@ BEGIN
         RETURN;
     END IF;
 
-    IF to_regclass('b24_sources') IS NULL OR (
+    -- Unqualified CREATE TABLE targets current_schema(), but a runtime
+    -- query can resolve a table later on search_path. Require both to agree.
+    IF EXISTS (
+        SELECT FROM (VALUES
+            ('b24_sources', ARRAY['source', 'next_offset', 'last_poll']),
+            ('b24_dialogs', ARRAY['source', 'id', 'state', 'due']),
+            ('b24_outbox', ARRAY['seq', 'source', 'dialog', 'generation', 'kind', 'body',
+                'reply_id', 'command_id', 'requester', 'previous_seq', 'status', 'attempts',
+                'due', 'published_id', 'created_at', 'turn_no', 'template_id'])
+        ) AS required(tbl, cols)
+        WHERE NOT EXISTS (
+            SELECT FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE t.oid = to_regclass(required.tbl) AND t.relkind = 'r'
+              AND n.nspname = current_schema()
+              AND required.cols <@ ARRAY(
+                  SELECT attname::text FROM pg_attribute
+                  WHERE attrelid = t.oid AND attnum > 0 AND NOT attisdropped
+              )
+        )
+    ) OR (
         SELECT count(*) FROM pg_index i
         JOIN pg_class idx ON idx.oid = i.indexrelid
         WHERE i.indisvalid AND (
