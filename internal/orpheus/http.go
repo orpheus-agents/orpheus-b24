@@ -32,9 +32,19 @@ type Client struct {
 	api, stream *api.Client
 }
 
+func ValidateAPIKey(key string) error {
+	if strings.TrimSpace(key) == "" || strings.IndexFunc(key, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return errors.New("invalid ORPHEUS_API_KEY: expected a nonblank key without control characters")
+	}
+	return nil
+}
+
 func New(endpoint, secret string) (*Client, error) {
+	if err := ValidateAPIKey(secret); err != nil {
+		return nil, err
+	}
 	base, err := url.ParseRequestURI(endpoint)
-	if err != nil || config.NormalizeHost(base) != nil || (base.Scheme != "https" && base.Scheme != "http") || base.User != nil || base.RawQuery != "" || base.ForceQuery || strings.Contains(endpoint, "#") || strings.TrimSpace(secret) == "" {
+	if err != nil || config.NormalizeHost(base) != nil || (base.Scheme != "https" && base.Scheme != "http") || base.User != nil || base.RawQuery != "" || base.ForceQuery || strings.Contains(endpoint, "#") {
 		return nil, errors.New("invalid Orpheus configuration")
 	}
 	transport := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -45,7 +55,7 @@ func New(endpoint, secret string) (*Client, error) {
 		return nil
 	}))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("invalid Orpheus settings")
 	}
 	// The stream has its own heartbeat timeout instead of a request deadline.
 	stream := *client

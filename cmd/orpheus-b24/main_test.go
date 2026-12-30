@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -32,6 +33,39 @@ func TestRetentionDays(t *testing.T) {
 		got, err := retentionDays(input)
 		if (err != nil) != (want < 0) || err == nil && got != want {
 			t.Errorf("%q: %d %v", input, got, err)
+		}
+	}
+}
+
+func TestMigrationArguments(t *testing.T) {
+	t.Setenv("DATABASE_URL", "")
+	for _, args := range [][]string{{"migrate"}, {"migrate", "reset"}, {"migrate", "down", "all"}, {"serve", "down"}} {
+		if err := run(t.Context(), args); err == nil || err.Error() == "DATABASE_URL is required" {
+			t.Fatalf("expected usage error for %q, got %v", args, err)
+		}
+	}
+	for _, direction := range []string{"up", "down"} {
+		if err := run(t.Context(), []string{"migrate", direction}); err == nil || err.Error() != "DATABASE_URL is required" {
+			t.Fatalf("migrate %s should require a database, got %v", direction, err)
+		}
+	}
+}
+
+func TestInvalidOrpheusKey(t *testing.T) {
+	t.Setenv("WORKFLOWS_DIR", "../../workflows")
+	t.Setenv("ORPHEUS_BASE_URL", "http://127.0.0.1:1")
+	t.Setenv("B24_WEBHOOK_URL", "https://portal.invalid/rest/1/test/")
+	t.Setenv("B24_BOT_TOKEN", "test")
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("ORPHEUS_API_KEY", "")
+	if err := run(t.Context(), []string{"check"}); err != nil {
+		t.Fatalf("offline check requires credentials: %v", err)
+	}
+	t.Setenv("ORPHEUS_API_KEY", "probe\nkey")
+	for _, action := range []string{"check", "validate", "serve"} {
+		err := run(t.Context(), []string{action})
+		if err == nil || !strings.Contains(err.Error(), "ORPHEUS_API_KEY") || strings.Contains(err.Error(), "probe") {
+			t.Errorf("%s: expected a safe API key error, got %v", action, err)
 		}
 	}
 }

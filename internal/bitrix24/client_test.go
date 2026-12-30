@@ -89,7 +89,7 @@ func TestInvalidHTTPSStopsBotChecks(t *testing.T) {
 			if Retryable(err) || err == nil || !strings.Contains(err.Error(), "HTTPS") || strings.Contains(err.Error(), "private") {
 				t.Fatal("bot validation", err)
 			}
-			_, err = c.Fetch(t.Context(), 0)
+			_, err = c.Fetch(t.Context(), 0, MaxPageSize)
 			if e, ok := errors.AsType[*Error](err); !ok || !e.Fatal() {
 				t.Fatal("polling", err)
 			}
@@ -222,7 +222,7 @@ func TestMethodCooldown(t *testing.T) {
 
 	ctx, stop := context.WithTimeout(t.Context(), time.Second)
 	defer stop()
-	if _, err := c.Fetch(ctx, 0); err != nil {
+	if _, err := c.Fetch(ctx, 0, MaxPageSize); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -280,7 +280,12 @@ func TestFetchAndDecode(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.http.Transport = server.Client().Transport
-	page, err := c.Fetch(t.Context(), 33)
+	for _, limit := range []int{0, MaxPageSize + 1} {
+		if _, err := c.Fetch(t.Context(), 33, limit); err == nil {
+			t.Fatalf("accepted invalid page limit %d", limit)
+		}
+	}
+	page, err := c.Fetch(t.Context(), 33, MaxPageSize)
 	if err != nil || page.Validate(33) != nil || page.NextOffset != 34 || len(page.Events) != 1 {
 		t.Fatal(page, err)
 	}
@@ -397,7 +402,7 @@ func TestSmallerFetchPreservesOffset(t *testing.T) {
 	}
 	c.http.Transport = srv.Client().Transport
 	c.gap = 0
-	page, err := c.Fetch(t.Context(), 41)
+	page, err := c.Fetch(t.Context(), 41, MaxPageSize)
 	if err != nil || page.Validate(41) != nil || page.NextOffset != 42 || fmt.Sprint(sizes) != "[100 50]" {
 		t.Fatal(page, err, sizes)
 	}
@@ -412,7 +417,7 @@ func TestFetchReducesLimitAfterQueryTimeout(t *testing.T) {
 			t.Error("acknowledged an uncommitted page")
 		}
 		sizes = append(sizes, p.Limit)
-		if p.Limit > 50 {
+		if p.Limit > 12 {
 			retryAt = time.Now().Add(time.Second)
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -433,8 +438,9 @@ func TestFetchReducesLimitAfterQueryTimeout(t *testing.T) {
 	c.gap = 0
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	page, err := c.Fetch(ctx, 41)
-	if err != nil || page.Validate(41) != nil || page.NextOffset != 42 || len(page.Events) != 1 || fmt.Sprint(sizes) != "[100 50]" {
+	// A previous database timeout has already lowered the starting limit.
+	page, err := c.Fetch(ctx, 41, 25)
+	if err != nil || page.Validate(41) != nil || page.NextOffset != 42 || len(page.Events) != 1 || fmt.Sprint(sizes) != "[25 12]" {
 		t.Fatal(page, err, sizes)
 	}
 }
@@ -481,7 +487,7 @@ func TestFetchClientDeadline(t *testing.T) {
 			c.http.Transport = srv.Client().Transport
 			c.http.Timeout = 300 * time.Millisecond
 			c.gap = 0
-			page, err := c.Fetch(ctx, 41)
+			page, err := c.Fetch(ctx, 41, MaxPageSize)
 			if tc == "cancel" {
 				if !errors.Is(err, context.Canceled) || len(limits) != 1 {
 					t.Fatal("expected cancellation without a retry", err, len(limits))
@@ -521,7 +527,7 @@ func TestFetchStopsShrinkingAtOneOrUnrelatedError(t *testing.T) {
 			}
 			c.http.Transport = srv.Client().Transport
 			c.gap = 0
-			_, err = c.Fetch(t.Context(), 41)
+			_, err = c.Fetch(t.Context(), 41, MaxPageSize)
 			if e, ok := errors.AsType[*Error](err); !ok || e.Code != tc.code || fmt.Sprint(sizes) != tc.limits {
 				t.Fatal(err, sizes)
 			}
@@ -544,7 +550,7 @@ func TestQueryTimeoutCooldownOnlyBlocksPolling(t *testing.T) {
 	c.gap = 0
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if _, err := c.Fetch(ctx, 41); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := c.Fetch(ctx, 41, MaxPageSize); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal("expected interruption during polling cooldown", err)
 	}
 	if time.Until(c.reserve("Event.get")) < time.Minute || !c.ReserveSend(Outgoing{}).IsZero() {

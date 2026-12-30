@@ -34,8 +34,23 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) == 2 && args[0] == "migrate" && (args[1] == "up" || args[1] == "down") {
+		db, err := open(ctx)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		err = migrations.Run(ctx, db, args[1])
+		if errors.Is(err, migrations.ErrIncompleteBaseline) {
+			return migrations.ErrIncompleteBaseline
+		}
+		if err != nil {
+			return errors.New("migration failed")
+		}
+		return nil
+	}
 	if len(args) != 1 {
-		return errors.New("expected check, validate, migrate, serve or healthcheck")
+		return errors.New("expected check, validate, migrate up, migrate down, serve or healthcheck")
 	}
 	addr := os.Getenv("LISTEN_ADDR")
 	if addr == "" {
@@ -68,17 +83,6 @@ func run(ctx context.Context, args []string) error {
 		}
 		return nil
 	}
-	if action == "migrate" {
-		db, err := open(ctx)
-		if err != nil {
-			return err
-		}
-		defer db.Close()
-		if migrations.Up(ctx, db) != nil {
-			return errors.New("migration failed")
-		}
-		return nil
-	}
 	if action != "validate" && action != "serve" && action != "check" {
 		return errors.New("unknown command")
 	}
@@ -98,17 +102,21 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	apiKey := os.Getenv("ORPHEUS_API_KEY")
 	if action == "check" {
-		return nil
+		if apiKey == "" {
+			return nil
+		}
+		return orpheus.ValidateAPIKey(apiKey)
 	}
 	b := routes.Bot
 	bot, err := bitrix24.New(os.Getenv(b.WebhookEnv), os.Getenv(b.TokenEnv), b.ID)
 	if err != nil {
 		return err
 	}
-	core, err := orpheus.New(os.Getenv("ORPHEUS_BASE_URL"), os.Getenv("ORPHEUS_API_KEY"))
+	core, err := orpheus.New(os.Getenv("ORPHEUS_BASE_URL"), apiKey)
 	if err != nil {
-		return errors.New("invalid Orpheus settings")
+		return err
 	}
 	if action == "validate" {
 		if _, err := core.CheckWorkflows(ctx, routes); err != nil {

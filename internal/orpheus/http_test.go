@@ -28,6 +28,15 @@ func mockCore(t *testing.T, handler http.HandlerFunc) *Client {
 	return client
 }
 
+func TestAPIKeyValidation(t *testing.T) {
+	for _, key := range []string{"", " ", "probe\n", "probe\r", "pro\tbe", "probe\x00", "probe\x1f", "probe\x7f"} {
+		_, err := New("https://core.invalid", key)
+		if err == nil || !strings.Contains(err.Error(), "ORPHEUS_API_KEY") || strings.Contains(err.Error(), "probe") {
+			t.Errorf("expected a safe API key error for %q, got %v", key, err)
+		}
+	}
+}
+
 func TestLookupBeforeCancellation(t *testing.T) {
 	op := Operation{Namespace: "bitrix24/support", ExternalKey: "test.invalid/42/support/chat7/0", Key: uuid.New()}
 	fp := op.Key.String()

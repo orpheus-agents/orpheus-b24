@@ -17,11 +17,12 @@ import (
 	"github.com/orpheus-agents/orpheus-b24/internal/config"
 	"github.com/orpheus-agents/orpheus-b24/internal/localize"
 	"github.com/orpheus-agents/orpheus-b24/internal/orpheus"
+	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
 )
 
 type Transport interface {
 	Validate(context.Context) error
-	Fetch(context.Context, int64) (bitrix24.Page, error)
+	Fetch(context.Context, int64, int) (bitrix24.Page, error)
 	ReserveSend(bitrix24.Outgoing) time.Time
 	SendReserved(context.Context, bitrix24.Outgoing) (int64, error)
 }
@@ -37,25 +38,30 @@ type Connector struct {
 	Routes        *config.Routes
 	messages      *localize.Catalog
 	source        string
+	pageLimit     int // Owned by the polling loop.
 	RetentionDays int
 }
 
 func New(db *pgxpool.Pool, core *orpheus.Client, bot *bitrix24.Client, r *config.Routes, messages *localize.Catalog) *Connector {
 	source := fmt.Sprintf("%s/%d", bot.Portal, bot.ID)
-	return &Connector{metrics: newMetrics(), DB: db, Core: core, Bot: bot, BotID: bot.ID, Portal: bot.Portal, Routes: r, source: source, messages: messages, RetentionDays: DefaultRetentionDays}
+	return &Connector{
+		metrics: newMetrics(), DB: db, Core: core, Bot: bot, BotID: bot.ID, Portal: bot.Portal,
+		Routes: r, source: source, messages: messages,
+		pageLimit: bitrix24.MaxPageSize, RetentionDays: DefaultRetentionDays,
+	}
 }
 
 // A poll can change several dialogs, including the public /id queue.
 // Publish their combined discard count only after PostgreSQL commits.
 type dialogTx struct {
-	pgx.Tx
+	*db.Queries
 	discarded int64
 }
 
 func (c *Connector) transaction(ctx context.Context, fn func(*dialogTx) error) error {
 	var tx dialogTx
-	err := pgx.BeginFunc(ctx, c.DB, func(db pgx.Tx) error {
-		tx.Tx = db
+	err := pgx.BeginFunc(ctx, c.DB, func(conn pgx.Tx) error {
+		tx.Queries = db.New(conn)
 		return fn(&tx)
 	})
 	if err == nil && tx.discarded > 0 {
@@ -73,13 +79,12 @@ type change struct {
 }
 
 func (c *Connector) load(ctx context.Context, tx *dialogTx, id string) (*change, error) {
-	x := &change{ctx: ctx, tx: tx, c: c}
-	var data []byte
-	err := tx.QueryRow(ctx, "SELECT state,due FROM b24_dialogs WHERE source=$1 AND id=$2 FOR UPDATE", c.source, id).Scan(&data, &x.due)
+	row, err := tx.LockDialog(ctx, db.LockDialogParams{Source: c.source, ID: id})
 	if err != nil {
 		return nil, err
 	}
-	if err = json.Unmarshal(data, &x.s); err != nil {
+	x := &change{ctx: ctx, tx: tx, c: c, due: row.Due}
+	if err = json.Unmarshal(row.State, &x.s); err != nil {
 		return nil, err
 	}
 	if x.s.key() != id {
@@ -103,8 +108,7 @@ func (x *change) save() error {
 	if err != nil {
 		return err
 	}
-	_, err = x.tx.Exec(x.ctx, "UPDATE b24_dialogs SET state=$3,due=$4 WHERE source=$1 AND id=$2", x.c.source, x.s.key(), b, x.due)
-	return err
+	return x.tx.SaveDialog(x.ctx, db.SaveDialogParams{Source: x.c.source, ID: x.s.key(), State: b, Due: x.due})
 }
 
 func (c *Connector) update(ctx context.Context, id string, fn func(*change) error) error {
@@ -121,16 +125,14 @@ func (c *Connector) update(ctx context.Context, id string, fn func(*change) erro
 }
 
 func (x *change) sentMessage(id int64) (bool, error) {
-	var sent bool
-	err := x.tx.QueryRow(x.ctx, `SELECT EXISTS(
-     SELECT FROM b24_outbox WHERE source=$1 AND dialog=$2 AND generation=$3
-     AND published_id=$4 AND status='sent')`, x.c.source, x.s.key(), x.s.Generation, id).Scan(&sent)
-	return sent, err
+	return x.tx.SentMessage(x.ctx, db.SentMessageParams{
+		Source: x.c.source, Dialog: x.s.key(), Generation: x.s.Generation, MessageID: id,
+	})
 }
 
 func (x *change) clearProgress() error {
-	tag, err := x.tx.Exec(x.ctx, "DELETE FROM b24_outbox WHERE source=$1 AND dialog=$2 AND kind='progress' AND status='queued'", x.c.source, x.s.key())
-	x.tx.discarded += tag.RowsAffected()
+	n, err := x.tx.DiscardProgress(x.ctx, db.DiscardProgressParams{Source: x.c.source, Dialog: x.s.key()})
+	x.tx.discarded += n
 	return err
 }
 
@@ -150,11 +152,11 @@ func (x *change) enqueue(kind, body string, reply, command, author int64) error 
 		if !bitrix24.UsesCommandAnswer(x.s.Dialog, command) {
 			templateID = new(uuid.New())
 		}
-		var seq int64
-		err := x.tx.QueryRow(x.ctx, `
-   INSERT INTO b24_outbox(source,dialog,generation,kind,body,reply_id,command_id,requester,previous_seq,turn_no,template_id)
-   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING seq`,
-			x.c.source, x.s.key(), x.s.Generation, kind, part, reply, command, author, previous, x.s.Turn, templateID).Scan(&seq)
+		seq, err := x.tx.EnqueuePart(x.ctx, db.EnqueuePartParams{
+			Source: x.c.source, Dialog: x.s.key(), Generation: x.s.Generation, Kind: kind,
+			Body: part, ReplyID: reply, CommandID: command, Requester: author,
+			PreviousSeq: previous, TurnNo: x.s.Turn, TemplateID: templateID,
+		})
 		if err != nil {
 			return err
 		}
@@ -165,8 +167,8 @@ func (x *change) enqueue(kind, body string, reply, command, author int64) error 
 }
 
 func (x *change) clear() error {
-	tag, err := x.tx.Exec(x.ctx, "DELETE FROM b24_outbox WHERE source=$1 AND dialog=$2 AND status='queued'", x.c.source, x.s.key())
-	x.tx.discarded += tag.RowsAffected()
+	n, err := x.tx.DiscardQueue(x.ctx, db.DiscardQueueParams{Source: x.c.source, Dialog: x.s.key()})
+	x.tx.discarded += n
 	return err
 }
 
@@ -192,18 +194,34 @@ func (x *change) resetChat() error {
 	return prior.save()
 }
 
+const pageWriteTimeout = 30 * time.Second
+
 func (c *Connector) poll(ctx context.Context) (bool, error) {
-	var offset int64
-	err := c.DB.QueryRow(ctx, "SELECT next_offset FROM b24_sources WHERE source=$1", c.source).Scan(&offset)
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	offset, err := db.New(c.DB).PollOffset(readCtx, c.source)
+	cancel()
 	if err != nil {
 		return false, err
 	}
-	p, err := c.Bot.Fetch(ctx, offset)
+	p, err := c.Bot.Fetch(ctx, offset, c.pageLimit)
 	if err != nil {
 		return false, err
 	}
+	started := time.Now()
 	if err := c.ingest(ctx, offset, p); err != nil {
+		// Fetch may already have reduced the page after an API timeout.
+		smaller := min(c.pageLimit, len(p.Events)) / 2
+		if smaller > 0 && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			c.pageLimit = smaller
+			slog.Warn("retrying smaller event page", "limit", c.pageLimit, "reason", "database timeout")
+		}
 		return false, err
+	}
+	if !p.HasMore {
+		c.pageLimit = bitrix24.MaxPageSize
+	} else if len(p.Events) == c.pageLimit && time.Since(started) < pageWriteTimeout/2 {
+		// Recover throughput even when new events keep the queue nonempty.
+		c.pageLimit = min(2*c.pageLimit, bitrix24.MaxPageSize)
 	}
 	c.metrics.poll.SetToCurrentTime()
 	return p.HasMore, nil
@@ -215,9 +233,11 @@ func (c *Connector) ingest(ctx context.Context, offset int64, p bitrix24.Page) e
 	if err := p.Validate(offset); err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, pageWriteTimeout)
+	defer cancel()
 	return c.transaction(ctx, func(tx *dialogTx) error {
-		var current int64
-		if err := tx.QueryRow(ctx, "SELECT next_offset FROM b24_sources WHERE source=$1 FOR UPDATE", c.source).Scan(&current); err != nil {
+		current, err := tx.LockPollOffset(ctx, c.source)
+		if err != nil {
 			return err
 		}
 		if current != offset {
@@ -237,8 +257,7 @@ func (c *Connector) ingest(ctx context.Context, offset int64, p bitrix24.Page) e
 				return err
 			}
 		}
-		_, err := tx.Exec(ctx, "UPDATE b24_sources SET next_offset=$2,last_poll=now() WHERE source=$1", c.source, p.NextOffset)
-		return err
+		return tx.CommitPoll(ctx, db.CommitPollParams{Source: c.source, NextOffset: p.NextOffset})
 	})
 }
 
@@ -248,7 +267,11 @@ func (c *Connector) receive(ctx context.Context, tx *dialogTx, m bitrix24.Input)
 		return nil
 	}
 	if m.Change == "" {
-		if _, err := tx.Exec(ctx, "INSERT INTO b24_dialogs(source,id,state) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", c.source, st.key(), st); err != nil {
+		data, err := json.Marshal(st)
+		if err != nil {
+			return err
+		}
+		if err := tx.EnsureDialog(ctx, db.EnsureDialogParams{Source: c.source, ID: st.key(), State: data}); err != nil {
 			return err
 		}
 	}
@@ -266,32 +289,26 @@ func (c *Connector) receive(ctx context.Context, tx *dialogTx, m bitrix24.Input)
 }
 
 func (c *Connector) recover(ctx context.Context) error {
-	_, err := c.DB.Exec(ctx, "INSERT INTO b24_sources(source) VALUES($1) ON CONFLICT DO NOTHING", c.source)
-	if err != nil {
+	q := db.New(c.DB)
+	if err := q.EnsureSource(ctx, c.source); err != nil {
 		return err
 	}
-	var gap bool
-	if err = c.DB.QueryRow(ctx, "SELECT coalesce(last_poll<now()-interval '24 hours',false) FROM b24_sources WHERE source=$1", c.source).Scan(&gap); err != nil {
+	gap, err := q.PollExpired(ctx, c.source)
+	if err != nil {
 		return err
 	}
 	if gap {
 		slog.Warn("Bitrix24 queue may have expired after 24 hours")
 	}
 	// Dispatch rechecks permissions, generation and earlier parts before retrying.
-	tag, err := c.DB.Exec(ctx, `UPDATE b24_outbox SET status=CASE
-		WHEN template_id IS NOT NULL AND attempts < $2 THEN 'queued' ELSE 'unknown' END
-		WHERE source=$1 AND status='sending'`, c.source, maxSendAttempts)
+	count, err := q.RecoverInterrupted(ctx, db.RecoverInterruptedParams{Source: c.source, MaxAttempts: maxSendAttempts})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() > 0 {
-		slog.Warn("interrupted publications", "count", tag.RowsAffected())
+	if count > 0 {
+		slog.Warn("interrupted publications", "count", count)
 	}
-	rows, err := c.DB.Query(ctx, "SELECT id FROM b24_dialogs WHERE source=$1", c.source)
-	if err != nil {
-		return err
-	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	ids, err := q.ListDialogs(ctx, c.source)
 	if err != nil {
 		return err
 	}

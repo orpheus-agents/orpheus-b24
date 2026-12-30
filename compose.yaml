@@ -21,7 +21,7 @@ services:
 
   migrate:
     <<: *app
-    command: ["migrate"]
+    command: ["migrate", "up"]
     healthcheck:
       disable: true
     depends_on:

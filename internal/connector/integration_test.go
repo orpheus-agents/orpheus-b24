@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/orpheus-agents/orpheus-b24/internal/bitrix24"
 	"github.com/orpheus-agents/orpheus-b24/internal/config"
@@ -32,7 +33,7 @@ type fakeBot struct {
 }
 
 func (b *fakeBot) Validate(context.Context) error { return nil }
-func (b *fakeBot) Fetch(_ context.Context, offset int64) (bitrix24.Page, error) {
+func (b *fakeBot) Fetch(_ context.Context, offset int64, _ int) (bitrix24.Page, error) {
 	if offset == 0 {
 		return b.page, nil
 	}
@@ -137,11 +138,7 @@ func fixture(t *testing.T, handler http.HandlerFunc) (*Connector, *fakeBot) {
 		t.Fatal(e)
 	}
 	t.Cleanup(db.Close)
-	for range 2 {
-		if e = migrations.Up(ctx, db); e != nil {
-			t.Fatal(e)
-		}
-	}
+	must(t, migrations.Run(ctx, db, "up"))
 	routes := loadRoutes(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -740,6 +737,133 @@ func TestResetWhilePosting(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+func TestPollDatabaseDeadlines(t *testing.T) {
+	c, bot := fixture(t, nil)
+	ctx := t.Context()
+	cfg := c.DB.Config()
+	var budgets []time.Duration
+	cfg.PrepareConn = func(ctx context.Context, _ *pgx.Conn) (bool, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			return true, errors.New("unbounded database acquisition")
+		}
+		budgets = append(budgets, time.Until(deadline))
+		return true, nil
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	must(t, err)
+	defer pool.Close()
+	c.DB = pool
+	bot.page = bitrix24.Page{Events: []bitrix24.Event{}}
+	_, err = c.poll(ctx)
+	must(t, err)
+	if len(budgets) != 2 || budgets[0] <= 0 || budgets[0] > 5*time.Second ||
+		budgets[1] < 25*time.Second || budgets[1] > 30*time.Second {
+		t.Fatalf("unexpected cursor and page deadlines: %v", budgets)
+	}
+}
+
+func TestPollRetriesAfterRowLock(t *testing.T) {
+	c, bot := fixture(t, nil)
+	ctx := t.Context()
+	tx, err := c.DB.Begin(ctx)
+	must(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, "SELECT next_offset FROM b24_sources FOR UPDATE")
+	must(t, err)
+	bot.page = bitrix24.Page{Events: []bitrix24.Event{event(1, 1, "retry"), event(2, 1, "next")}, NextOffset: 3}
+
+	short, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if _, err := c.poll(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline while waiting for the row lock, got %v", err)
+	}
+	if c.pageLimit != bitrix24.MaxPageSize {
+		t.Fatal("caller cancellation reduced the page size")
+	}
+	expectSample(t, samples(t, c), "last_poll_timestamp_seconds", "0")
+	must(t, tx.Rollback(ctx))
+	_, err = c.poll(ctx)
+	must(t, err)
+	var offset, queued int
+	must(t, c.DB.QueryRow(ctx, `SELECT next_offset, jsonb_array_length(state->'Queue')
+		FROM b24_sources JOIN b24_dialogs USING (source)`).Scan(&offset, &queued))
+	if offset != 3 || queued != 2 {
+		t.Fatalf("after retry: offset=%d queued=%d", offset, queued)
+	}
+}
+
+// Fail partway through the first two pages to force two rollbacks.
+type pageTimeout struct{ inserts int }
+
+func (p *pageTimeout) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(q.SQL, "INSERT INTO b24_outbox") {
+		p.inserts++
+		if p.inserts == 3 || p.inserts == 5 {
+			expired, cancel := context.WithDeadline(ctx, time.Time{})
+			defer cancel()
+			return expired
+		}
+	}
+	return ctx
+}
+
+func (*pageTimeout) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+type pagedBot struct {
+	*fakeBot
+	total    int64
+	requests [][2]int64
+}
+
+func (b *pagedBot) Fetch(_ context.Context, offset int64, limit int) (bitrix24.Page, error) {
+	b.requests = append(b.requests, [2]int64{offset, int64(limit)})
+	start := max(offset, 1)
+	end := min(start+int64(limit), b.total+1)
+	p := bitrix24.Page{Events: []bitrix24.Event{}, NextOffset: end, HasMore: end <= b.total}
+	for id := start; id < end; id++ {
+		p.Events = append(p.Events, command(id, "id"))
+	}
+	return p, nil
+}
+
+func TestPollShrinksAfterDatabaseTimeout(t *testing.T) {
+	c, bot := fixture(t, nil)
+	ctx := t.Context()
+	cfg := c.DB.Config()
+	cfg.ConnConfig.Tracer = &pageTimeout{}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	must(t, err)
+	defer pool.Close()
+	c.DB = pool
+	b := &pagedBot{fakeBot: bot, total: 4}
+	c.Bot = b
+
+	for range 2 {
+		if _, err := c.poll(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected page timeout, got %v", err)
+		}
+		expectSample(t, samples(t, c), "last_poll_timestamp_seconds", "0")
+	}
+	// Two new commands arrive per poll while the database recovers.
+	for _, wantMore := range []bool{true, true, true, false, false} {
+		b.total += 2
+		more, err := c.poll(ctx)
+		must(t, err)
+		if more != wantMore {
+			t.Fatalf("unexpected backlog after %v", b.requests)
+		}
+	}
+	if fmt.Sprint(b.requests) != "[[0 100] [0 2] [0 1] [2 2] [4 4] [8 8] [13 100]]" {
+		t.Fatalf("unexpected offsets and limits: %v", b.requests)
+	}
+	var ids []int64
+	must(t, c.DB.QueryRow(ctx, "SELECT array_agg(reply_id ORDER BY seq) FROM b24_outbox").Scan(&ids))
+	if fmt.Sprint(ids) != "[1 2 3 4 5 6 7 8 9 10 11 12 13 14]" {
+		t.Fatalf("unexpected command receipts: %v", ids)
+	}
 }
 
 func TestPageRollback(t *testing.T) {

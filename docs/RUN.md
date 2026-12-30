@@ -111,6 +111,9 @@ to correct a hidden command.
 
 ## 3. Start with Docker Compose
 
+For an upgrade, use the Compose file from the same release as the image.
+See [database migrations](STORAGE.md#database-migrations).
+
 Edit the YAML between the two `---` lines in `workflows.local/assistant.md`.
 Set `bitrix24.bot_id` to the bot ID and use active Orpheus names for `profile`
 and `sandbox_template`. Leave both access lists empty. Keep the file readable

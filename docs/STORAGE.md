@@ -14,6 +14,47 @@ docker compose exec b24-db psql -U bitrix24 -d bitrix24 -c "SELECT seq,kind,stat
 
 Compose maps host `127.0.0.1:8083` to container `:8080`. The standalone `LISTEN_ADDR` defaults to `127.0.0.1:8080`. Keep `/healthz`, `/readyz` and `/metrics` private.
 
+## Database migrations
+
+Use a dedicated PostgreSQL database. Compose runs `migrate up` before the
+connector starts. Goose serializes migrations with a PostgreSQL session lock
+and records each applied version in `goose_db_version`.
+
+When upgrading from v0.1.0, update the Compose file and image together.
+Keep the database volume. The first migration uses the existing tables,
+including pending deliveries and their delivery IDs. It reuses all six
+secondary indexes without blocking writes.
+
+**Running `migrate down` rolls back one version. Reverting the first
+migration drops all three connector tables and their data.**
+
+### Repair the baseline
+
+If `migrate up` reports `incomplete v0.1.0 connector schema`, check
+`SHOW search_path` and `SELECT current_schema()`. Put the schema containing
+all three connector tables first on the search path for both migration
+and runtime connections. The migration checks the entire database before
+creating tables, even when the previous schema is absent from the search path.
+
+Compare column types, nullability, defaults and indexes with the
+[v0.1.0 schema](../migrations/testdata/v0.1.0.sql).
+Recover missing tables or columns and their data from a backup.
+Check that `b24_sources(source)`, `b24_dialogs(source, id)` and
+`b24_outbox(seq)` have non-null keys with immediate uniqueness across
+all rows. Resolve duplicates before restoring a missing unique index.
+The source and dialog inserts use `ON CONFLICT DO NOTHING` without a
+target. Neither table can have a deferrable unique or exclusion constraint,
+even if its primary key is immediate.
+Restore any missing defaults. The default for `b24_outbox.seq` must call
+`nextval` on the sequence owned by that column. Keep the original
+increment and cache size of 1, with cycling disabled. When restoring
+explicit IDs, stop writers and ensure the next ID exceeds the highest
+restored ID before retrying the migration. Never rewind the sequence.
+For a missing index, use its original
+definition with `CREATE INDEX CONCURRENTLY`. For an invalid index, use
+`REINDEX INDEX CONCURRENTLY`. Run each repair outside a transaction,
+then retry `migrate up`. Do not roll back the baseline to repair an index.
+
 ## Polling recovery
 
 `Event.get` starts with 100 events and a 20-second deadline per request.
@@ -22,11 +63,19 @@ The connector halves the limit down to one event on any of these failures.
 - A response exceeds 16 MiB.
 - The client times out waiting for headers or reading an HTTP 200 or 503 body.
 - The portal returns HTTP 503 with [`BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION`](https://apidocs.bitrix24.com/settings/performance/limits.html).
+- Saving a page of two or more events exceeds the database deadline.
 
 Look for `retrying smaller event page` in the logs. The reason and new limit
 identify the retry. It keeps the same offset and honors `Retry-After`.
 Other errors do not shrink the page. If a single event still fails, the
 poll loop backs off and starts a new fetch at the last committed offset.
+
+The connector allows 5 seconds to read the offset and 30 seconds to save
+the whole page, including waits for a database connection or lock.
+These limits exclude the Bitrix24 request. After a write timeout, the next
+poll reads from the last committed offset with half as many events.
+While events are waiting, each full page saved in under 15 seconds doubles
+the limit up to 100. Once the backlog clears, the limit resets to 100.
 
 PostgreSQL commits the events and `nextOffset` together. The next poll
 acknowledges them. Even an empty successful poll updates the timestamp.

@@ -1,24 +1,43 @@
 # Development
 
-Use Linux, Go 1.27.5, Python 3, OpenSSL, Make and Docker with Compose.
-From the repository root run both CI checks. The first run downloads tools and images.
+Use Make and Docker with Compose on Linux. Run the CI checks from the
+repository root as a non-root user. The first run builds the tools image
+with Go 1.27.5, sqlc, Python, OpenSSL and the linters.
 
 - `make check` runs static checks, builds the module, tests Go with the race
   detector against disposable PostgreSQL and runs the Python hook tests.
+- `make trivy` runs as part of `make check`. It fails on HIGH or CRITICAL
+  vulnerabilities in Go dependencies or misconfigurations in either Dockerfile.
+- `sh scripts/test-tools.sh` checks the user ID guard, workflow syntax,
+  ShellCheck, SQL generation and Trivy in a temporary copy.
 - `make smoke` builds the image and runs it on an isolated Docker network
   with PostgreSQL and simulated APIs. It checks migration, token rejection,
   recovery after a temporary outage, polling, one reply despite a lost
   receipt, readiness and shutdown.
 
-Use `make fix gofix` to apply formatting and Go updates. Inspect the diff.
+The tools use your UID and GID. Compose keeps the test database off host
+ports and removes it after the run. The checks use `compose.tools.yaml`
+and need no local bot settings.
+
+Run `make fix gofix` to apply formatting and Go updates. Inspect the diff.
 Follow the [review process](../AGENTS.md#development-workflow) for each pull request.
+
+## PostgreSQL
+
+Edit queries in `internal/store/queries/`. Run `make generate` and commit
+the sqlc output in `internal/store/db/`. Generation removes obsolete sqlc
+files only after it succeeds. `make check` regenerates the bindings in a
+temporary directory and fails on a diff.
+
+Add numbered Goose migrations in `migrations/`. Test both directions
+with `make test` on disposable PostgreSQL. See [migration rules](../AGENTS.md#database-and-migrations).
 
 ## Test against Orpheus
 
 Use an isolated local API without a worker, with the `default` profile and
-`codex` template. Set `TEST_ORPHEUS_URL` (host `127.0.0.1`),
+`codex` template. Export `TEST_ORPHEUS_URL` (host `127.0.0.1`),
 `TEST_ORPHEUS_API_KEY` and `TEST_DATABASE_URL` for a disposable database.
-Run `go test -count=1 -run '^TestLocalRealCore$' -v ./internal/connector`.
+Run `make test-core`. Only this optional test uses Docker host networking.
 The test submits a task, replays the request, checks recovery and the event
 stream, then cancels the task.
 
