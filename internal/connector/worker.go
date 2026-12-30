@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/orpheus-agents/orpheus-b24/internal/bitrix24"
 	"github.com/orpheus-agents/orpheus-b24/internal/localize"
 	"github.com/orpheus-agents/orpheus-b24/internal/orpheus"
 	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
@@ -379,6 +380,8 @@ func (x *change) complete(r api.Run) error {
 		if text, err = x.promote(); err != nil {
 			return err
 		}
+	} else {
+		text = bitrix24.Format(text)
 	}
 	s.Answers = nil
 	x.wake(0)

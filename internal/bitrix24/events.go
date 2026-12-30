@@ -169,18 +169,3 @@ func (e Event) Decode(bot int64) (Input, bool) {
 	}
 	return in, strings.TrimSpace(in.Text) != "" || len(in.Files) > 0 || e.Type == Edit
 }
-
-// Treat agent output as text. Neutralize executable Bitrix BB codes.
-var activeTags = regexp.MustCompile(`(?i)\[/?(?:user|chat|send|put|call|icon|img|url|context|disk|file|attach|command)(?:[= \]]|$)`)
-
-func Parts(text string) []string {
-	text = activeTags.ReplaceAllStringFunc(text, func(tag string) string { return "［" + tag[1:] })
-	runes := []rune(strings.ReplaceAll(text, "\x00", "�"))
-	var parts []string
-	for len(runes) > 0 {
-		n := min(len(runes), 20000)
-		parts = append(parts, string(runes[:n]))
-		runes = runes[n:]
-	}
-	return parts
-}

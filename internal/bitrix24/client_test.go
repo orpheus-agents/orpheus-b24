@@ -694,3 +694,30 @@ func TestDownloadUsesOnlyThePortal(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestNotify(t *testing.T) {
+	calls := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			DialogID, StatusMessageCode string
+			Duration                    int
+		}
+		if !strings.HasSuffix(r.URL.Path, "Chat.InputAction.notify") || json.NewDecoder(r.Body).Decode(&payload) != nil || payload.DialogID != "chat7" || payload.StatusMessageCode != "IMBOT_AGENT_ACTION_GENERATING" || payload.Duration != 25 {
+			t.Error("wrong indicator")
+		}
+		calls++
+		_, _ = io.WriteString(w, `{"result":{"result":true}}`)
+	}))
+	defer srv.Close()
+	cl, err := New(srv.URL+"/rest/1/test/", "secret", 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl.http.Transport = srv.Client().Transport
+	cl.gap = time.Minute
+	cl.Notify(t.Context(), "chat7")
+	cl.Notify(t.Context(), "chat7")
+	if calls != 1 {
+		t.Fatal("indicator exceeded rate limit")
+	}
+}

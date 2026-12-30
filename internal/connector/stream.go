@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/orpheus-agents/orpheus-b24/internal/bitrix24"
 	"github.com/orpheus-agents/orpheus-b24/internal/orpheus"
 	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
 	api "github.com/orpheus-agents/orpheus/client"
@@ -27,17 +28,22 @@ func (c *Connector) streams(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
 	var readers sync.WaitGroup
 	defer func() { cancel(); readers.Wait() }()
-	active := make(map[uuid.UUID]context.CancelFunc)
-	finished := make(chan uuid.UUID)
+	// The indicator lives for the run, including gaps between stream connections.
+	type watch struct {
+		ctx     context.Context
+		stop    context.CancelFunc
+		reading bool
+	}
+	active := make(map[uuid.UUID]*watch)
+	finished := make(chan *watch)
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case id := <-finished:
-			active[id]()
-			delete(active, id)
+		case w := <-finished:
+			w.reading = false
 		case <-tick.C:
 			runs, err := db.New(c.DB).ActiveRuns(ctx, c.source)
 			if err != nil {
@@ -47,24 +53,33 @@ func (c *Connector) streams(parent context.Context) error {
 			for _, run := range runs {
 				sub := subscription{dialog: run.ID, session: run.SessionID, run: run.RunID, cursor: run.EventCursor}
 				live[sub.run] = true
-				if active[sub.run] != nil {
+				w := active[sub.run]
+				if w == nil {
+					stream, stop := context.WithCancel(ctx)
+					w = &watch{ctx: stream, stop: stop}
+					active[sub.run] = w
+					if bot, ok := c.Bot.(interface{ Notify(context.Context, string) }); ok {
+						readers.Go(func() { c.indicate(stream, sub, bot.Notify) })
+					}
+				}
+				if w.reading {
 					continue
 				}
-				stream, stop := context.WithCancel(ctx)
-				active[sub.run] = stop
+				w.reading = true
 				readers.Go(func() {
-					if err := c.observe(stream, sub); err != nil && stream.Err() == nil {
+					if err := c.observe(w.ctx, sub); err != nil && w.ctx.Err() == nil {
 						slog.Warn("Orpheus stream interrupted", "run_id", sub.run)
 					}
 					select {
-					case finished <- sub.run:
+					case finished <- w:
 					case <-ctx.Done():
 					}
 				})
 			}
-			for id, stop := range active {
+			for id, w := range active {
 				if !live[id] {
-					stop()
+					w.stop()
+					delete(active, id)
 				}
 			}
 		}
@@ -311,8 +326,27 @@ func (x *change) messageUpdate(m api.Message) error {
 		w := x.c.Routes.Chat(s.Dialog)
 		if w != nil && w.Commentary && s.canReportProgress() && m.ID != s.LastProgress {
 			s.LastProgress = m.ID
-			return x.emit("progress", m.Text, 0)
+			return x.emit("progress", bitrix24.Format(m.Text), 0)
 		}
 	}
 	return nil
+}
+
+func (c *Connector) indicate(ctx context.Context, sub subscription, notify func(context.Context, string)) {
+	for ctx.Err() == nil {
+		_, dialog, ok := strings.Cut(sub.dialog, "/")
+		if !ok {
+			return
+		}
+		w := c.Routes.Chat(dialog)
+		if w == nil || w.ID+"/"+dialog != sub.dialog {
+			return
+		}
+		attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
+		notify(attempt, dialog)
+		cancel()
+		if !pause(ctx, 20*time.Second) {
+			return
+		}
+	}
 }

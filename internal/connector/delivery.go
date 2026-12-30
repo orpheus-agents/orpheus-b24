@@ -171,7 +171,7 @@ func (x *change) promote() (string, error) {
 		if err != nil {
 			return "", err
 		}
-		parts := bitrix24.Parts(answer.Text)
+		parts := bitrix24.Parts(bitrix24.Format(answer.Text))
 		var ids []int64
 		for i, row := range rows {
 			if i >= len(parts) || row.Body != parts[i] || (row.Status != "sent" && row.Status != "sending") {

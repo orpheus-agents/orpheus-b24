@@ -1425,3 +1425,50 @@ func TestResumeBeforeCompletion(t *testing.T) {
 		})
 	}
 }
+
+type notifyingBot struct {
+	*fakeBot
+	calls atomic.Int32
+}
+
+func (b *notifyingBot) Notify(_ context.Context, _ string) { b.calls.Add(1) }
+
+func TestIndicatorSurvivesStreamReconnect(t *testing.T) {
+	sid, rid := uuid.New(), uuid.New()
+	var streams atomic.Int32
+	reconnected := make(chan struct{})
+	c, b := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/events/stream") {
+			if streams.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			close(reconnected)
+			<-r.Context().Done()
+			return
+		}
+		_ = json.NewEncoder(w).Encode(api.Run{ID: rid, SessionID: sid, Status: api.RunStatusRunning})
+	})
+	bot := &notifyingBot{fakeBot: b}
+	c.Bot = bot
+	runningTask(t, c, sid, rid)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.streams(ctx) }()
+	select {
+	case <-reconnected:
+	case <-ctx.Done():
+		t.Fatal("no reconnect")
+	}
+	select {
+	case <-done:
+		t.Fatal("reader exited before cancellation")
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	<-done
+	if n := bot.calls.Load(); n != 1 {
+		t.Fatalf("got %d notifications for one run within 20 seconds", n)
+	}
+}

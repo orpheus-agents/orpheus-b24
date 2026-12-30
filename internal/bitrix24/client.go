@@ -368,3 +368,13 @@ func (c *Client) Download(ctx context.Context, id, limit int64) ([]byte, error) 
 	}
 	return data, nil
 }
+
+// Never delay a reply or polling to send a best-effort indicator.
+func (c *Client) Notify(ctx context.Context, dialog string) {
+	const method = "Chat.InputAction.notify"
+	if !c.reserve(method).IsZero() {
+		return
+	}
+	var result json.RawMessage
+	_ = c.do(ctx, method, map[string]any{"dialogId": dialog, "statusMessageCode": "IMBOT_AGENT_ACTION_GENERATING", "duration": 25}, &result)
+}

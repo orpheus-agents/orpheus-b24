@@ -90,6 +90,9 @@ class Mock(BaseHTTPRequestHandler):
             state["committed"] = data["offset"] == 16
             result = {"events": [] if state["committed"] else [event],
                       "hasMore": False, "nextOffset": 16}
+        elif self.path.endswith("Chat.InputAction.notify"):
+            assert data["dialogId"] == "12"
+            result = {"result": True}
         elif self.path.endswith("Chat.Message.send"):
             assert data["botToken"] == "mock-bot"
             assert data["dialogId"] == "12" and data["fields"]["message"] == "B24_OK"
