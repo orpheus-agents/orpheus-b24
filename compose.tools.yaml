@@ -1,0 +1,36 @@
+services:
+  tools:
+    image: ${ORPHEUS_TOOLS_IMAGE:?Run make tools}
+    build:
+      context: .docker/tools
+      args:
+        ORPHEUS_UID: ${ORPHEUS_UID:?}
+        ORPHEUS_GID: ${ORPHEUS_GID:?}
+    init: true
+    volumes:
+      - ./go.mod:/app/go.mod:ro
+      - ./go.sum:/app/go.sum:ro
+      - ./cmd:/app/cmd
+      - ./internal:/app/internal
+      - ./migrations:/app/migrations
+      - ./workflows:/app/workflows:ro
+      - ./sqlc.yaml:/app/sqlc.yaml:ro
+      - ./.golangci.yml:/app/.golangci.yml:ro
+      - ./Dockerfile:/app/Dockerfile:ro
+      - ./.docker/tools/Dockerfile:/app/.docker/tools/Dockerfile:ro
+      - ./.github/workflows:/app/.github/workflows:ro
+      - go-mod:/go/pkg/mod
+      - tools-cache:/home/orpheus/.cache
+
+  test-db:
+    image: postgres:16.10
+    environment:
+      POSTGRES_DB: b24_test
+      POSTGRES_PASSWORD: local-test-only
+    tmpfs: [/var/lib/postgresql/data]
+
+volumes:
+  go-mod:
+    name: orpheus-b24-tools-mod-${ORPHEUS_UID}-${ORPHEUS_GID}
+  tools-cache:
+    name: orpheus-b24-tools-cache-${ORPHEUS_UID}-${ORPHEUS_GID}

@@ -110,7 +110,7 @@ class Mock(BaseHTTPRequestHandler):
 
 server = ThreadingHTTPServer(("0.0.0.0", 8443), Mock)
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-tls.load_cert_chain("/test/cert.pem", "/test/key.pem")
+tls.load_cert_chain("/tmp/cert.pem", "/tmp/key.pem")
 server.socket = tls.wrap_socket(server.socket, server_side=True)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 ThreadingHTTPServer(("0.0.0.0", 8000), Mock).serve_forever()

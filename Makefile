@@ -1,57 +1,70 @@
-export GOTOOLCHAIN := go1.27.5
-SQLC := sqlc/sqlc:1.31.1
-GOLANGCI := golangci/golangci-lint:v2.14.0
-GO_INPUTS := $(wildcard .golangci.yml go.mod go.sum cmd internal migrations)
-LINTER = docker run --rm -w /app -e GOTOOLCHAIN=local \
-	$(foreach path,$(GO_INPUTS),-v "$(CURDIR)/$(path):/app/$(path):$(ACCESS)")
+export ORPHEUS_UID := $(shell id -u)
+export ORPHEUS_GID := $(shell id -g)
+export ORPHEUS_TOOLS_IMAGE := orpheus-b24-tools:$(shell cksum < .docker/tools/Dockerfile | awk '{print $$1 "-" $$2}')-$(ORPHEUS_UID)-$(ORPHEUS_GID)
+COMPOSE = docker compose --env-file /dev/null -f compose.tools.yaml -p orpheus-b24-tools
+RUN = $(COMPOSE) run --rm -T --no-deps tools
 
-.PHONY: check lint test fix gofix
-check: generate-check lint test
-	go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+.PHONY: check tools tools-build check-user generate generate-check workflow-check lint trivy test test-core fix gofix image smoke
+check: generate-check lint trivy test
 
-# Mount only the schema, query sources and output directory.
-SQLC_RUN = docker run --rm --user "$$(id -u):$$(id -g)" -w /app \
-	-v "$(CURDIR)/sqlc.yaml:/app/sqlc.yaml:ro" \
-	-v "$(CURDIR)/migrations:/app/migrations:ro" \
-	-v "$(CURDIR)/internal/store/queries:/app/internal/store/queries:ro" \
-	-v "$$out:/app/internal/store/db" $(SQLC) generate
+check-user:
+	@test "$$(id -u)" -gt 0 && test "$$ORPHEUS_UID" -gt 0 || { echo "Run make as a non-root user with a positive ORPHEUS_UID" >&2; exit 1; }
 
-.PHONY: generate generate-check
-generate:
-	@mkdir -p internal/store/db
-	@out="$(CURDIR)/internal/store/db"; $(SQLC_RUN)
+tools tools-build: check-user
+tools:
+	@docker image inspect "$(ORPHEUS_TOOLS_IMAGE)" >/dev/null 2>&1 || $(COMPOSE) build tools
 
-generate-check:
-	@set -e; out=$$(mktemp -d); trap 'rm -r -- "$$out"' EXIT; \
-		$(SQLC_RUN); diff -ru internal/store/db "$$out"
+tools-build:
+	$(COMPOSE) build tools
 
-lint: ACCESS = ro
-lint:
-	go mod tidy -diff
-	docker run --rm -i hadolint/hadolint:v2.15.1 < Dockerfile
+generate: tools
+	$(RUN) sqlc generate
+
+generate-check: tools
+	$(RUN) sh -ec 'dir=$$(mktemp -d); mkdir -p "$$dir/internal/store"; \
+		cp -R migrations sqlc.yaml "$$dir/"; cp -R internal/store/queries "$$dir/internal/store/"; \
+		cd "$$dir"; sqlc generate; diff -ru /app/internal/store/db internal/store/db'
+
+workflow-check: tools
+	$(RUN) find .github/workflows -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -exec actionlint {} +
+
+lint: tools workflow-check
 	POSTGRES_PASSWORD=mock docker compose --env-file /dev/null -f compose.yaml config --quiet
-	go fix -diff ./...
-	go vet ./...
-	$(LINTER) -v orpheus-b24-v2-mod:/go/pkg/mod -v orpheus-b24-v2-lint:/root/.cache \
-		$(GOLANGCI) golangci-lint run ./...
-	go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
-	go build ./...
-	@unused=$$(go run golang.org/x/tools/cmd/deadcode@v0.54.0 -test ./...) && { test -z "$$unused" || { echo "$$unused"; exit 1; }; }
+	$(RUN) hadolint Dockerfile .docker/tools/Dockerfile
+	$(RUN) go mod tidy -diff
+	$(RUN) go fix -diff ./...
+	$(RUN) go vet ./...
+	$(RUN) golangci-lint run ./...
+	$(RUN) govulncheck ./...
+	$(RUN) go build ./...
+	$(RUN) sh -ec 'unused=$$(deadcode -test ./...); test -z "$$unused" || { echo "$$unused"; exit 1; }'
 
-test:
-	./scripts/test.sh
+trivy: tools
+	$(RUN) trivy fs --no-progress --scanners vuln,misconfig --severity HIGH,CRITICAL --exit-code 1 \
+		--db-repository ghcr.io/aquasecurity/trivy-db:2 --db-repository mirror.gcr.io/aquasec/trivy-db:2 .
 
-fix: ACCESS = rw
-fix:
-	$(LINTER) --user "$$(id -u):$$(id -g)" -e HOME=/tmp $(GOLANGCI) golangci-lint fmt ./...
+test: tools
+	./scripts/test.sh $(COMPOSE)
 
-gofix:
-	go fix ./...
+# Only this opt-in probe connects to the host's loopback API.
+test-core: tools
+	@test -n "$$TEST_ORPHEUS_URL" && test -n "$$TEST_ORPHEUS_API_KEY" && test -n "$$TEST_DATABASE_URL" || \
+		{ echo "Set TEST_ORPHEUS_URL, TEST_ORPHEUS_API_KEY and TEST_DATABASE_URL" >&2; exit 1; }
+	docker run --rm --network host -e TEST_ORPHEUS_URL -e TEST_ORPHEUS_API_KEY -e TEST_DATABASE_URL \
+		-v "$(CURDIR)/go.mod:/app/go.mod:ro" -v "$(CURDIR)/go.sum:/app/go.sum:ro" \
+		-v "$(CURDIR)/internal:/app/internal:ro" -v "$(CURDIR)/migrations:/app/migrations:ro" \
+		-v "$(CURDIR)/workflows:/app/workflows:ro" "$(ORPHEUS_TOOLS_IMAGE)" \
+		go test -count=1 -run '^TestLocalRealCore$$' -v ./internal/connector
+
+fix: tools
+	$(RUN) golangci-lint fmt ./...
+
+gofix: tools
+	$(RUN) go fix ./...
 
 IMAGE ?= orpheus-b24:local
-.PHONY: image smoke
 image:
 	docker build -t "$(IMAGE)" .
 
-smoke: image
+smoke: tools image
 	./scripts/smoke.sh "$(IMAGE)"
