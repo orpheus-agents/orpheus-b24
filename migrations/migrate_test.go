@@ -98,6 +98,14 @@ func requireRejectedBaseline(t *testing.T, db *pgxpool.Pool) {
 func TestIncompleteBaseline(t *testing.T) {
 	const dropDialogKey = "ALTER TABLE b24_dialogs DROP CONSTRAINT b24_dialogs_pkey CASCADE"
 	for _, change := range []string{
+		"ALTER TABLE b24_sources ADD UNIQUE (source) DEFERRABLE",
+		"ALTER TABLE b24_dialogs ADD UNIQUE (source, id) DEFERRABLE",
+		"ALTER TABLE b24_dialogs ADD EXCLUDE USING btree (id WITH =) DEFERRABLE",
+		"ALTER TABLE b24_dialogs ALTER COLUMN due TYPE text USING due::text",
+		"ALTER TABLE b24_sources ALTER COLUMN next_offset TYPE integer",
+		"ALTER TABLE b24_outbox ALTER COLUMN template_id TYPE text USING template_id::text",
+		"ALTER TABLE b24_outbox ALTER COLUMN body TYPE varchar(10)",
+		"ALTER TABLE b24_outbox ALTER COLUMN previous_seq SET NOT NULL",
 		"ALTER TABLE b24_sources DROP CONSTRAINT b24_sources_pkey CASCADE",
 		"ALTER TABLE b24_outbox DROP CONSTRAINT b24_outbox_pkey",
 		dropDialogKey,

@@ -47,9 +47,9 @@ Read [README.md](README.md).
 * Edit SQL in `internal/store/queries/`, then run `make generate`; do not edit `internal/store/db/` by hand.
 * Keep data changes and DDL operations in separate migrations.
 * On live tables, build indexes concurrently in a separate nontransactional Goose migration. Add replacement CHECK constraints with `NOT VALID`, validate under the weaker lock, then drop the old constraint in a short catalog change.
-* Before adopting a baseline, verify that runtime queries resolve the required tables in the target schema. Check the columns and indexes in the PostgreSQL catalogs before recording the version. Keep writes available and test with a concurrent writer holding table locks.
+* Before adopting a baseline, verify that runtime queries resolve the required tables in the target schema. Check column types, nullability and indexes in the PostgreSQL catalogs before recording the version. Keep writes available and test with a concurrent writer holding table locks.
 * Detect existing connector tables across the dedicated database, including schemas outside `search_path`. Check the defaults and generated values that inserts rely on, including the target sequence for delivery IDs. Test that a missing default leaves the baseline unapplied.
-* Verify the immediate unique keys used by `ON CONFLICT DO NOTHING` and single-row updates. Partial indexes and included columns cannot establish those keys.
+* Verify the immediate unique keys used by `ON CONFLICT DO NOTHING` and single-row updates. Partial indexes and included columns cannot establish those keys. For untargeted conflicts, reject deferrable unique and exclusion constraints even alongside an immediate key. Test that case and an incompatible column type.
 * Test new migrations in both directions against the test database.
 
 ## Documentation

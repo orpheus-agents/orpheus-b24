@@ -17,12 +17,10 @@ BEGIN
     -- query can resolve a table later on search_path. Require both to agree.
     IF EXISTS (
         SELECT FROM (VALUES
-            ('b24_sources', ARRAY['source'], ARRAY['next_offset', 'last_poll']),
-            ('b24_dialogs', ARRAY['source', 'id'], ARRAY['state', 'due']),
-            ('b24_outbox', ARRAY['seq'], ARRAY['source', 'dialog', 'generation', 'kind', 'body',
-                'reply_id', 'command_id', 'requester', 'previous_seq', 'status', 'attempts',
-                'due', 'published_id', 'created_at', 'turn_no', 'template_id'])
-        ) AS required(tbl, key_cols, cols)
+            ('b24_sources', ARRAY['source']),
+            ('b24_dialogs', ARRAY['source', 'id']),
+            ('b24_outbox', ARRAY['seq'])
+        ) AS required(tbl, key_cols)
         WHERE NOT EXISTS (
             SELECT FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace
             WHERE t.oid = to_regclass(required.tbl) AND t.relkind = 'r'
@@ -40,11 +38,12 @@ BEGIN
                         WHERE k.pos <= i.indnkeyatts AND a.attnotnull AND NOT a.attisdropped
                     )
               )
-              AND required.cols <@ ARRAY(
-                  SELECT attname::text FROM pg_attribute
-                  WHERE attrelid = t.oid AND attnum > 0 AND NOT attisdropped
-              )
         )
+    ) OR EXISTS (
+        -- Untargeted ON CONFLICT checks every unique and exclusion constraint.
+        SELECT FROM pg_constraint
+        WHERE conrelid IN (to_regclass('b24_sources'), to_regclass('b24_dialogs'))
+          AND contype IN ('p', 'u', 'x') AND condeferrable
     ) OR (
         SELECT count(*) FROM pg_index i
         JOIN pg_class idx ON idx.oid = i.indexrelid
@@ -57,23 +56,43 @@ BEGIN
         RAISE EXCEPTION 'incomplete v0.1.0 connector schema' USING ERRCODE = 'B2401';
     END IF;
 
-    -- Check the defaults omitted by EnsureSource and EnqueuePart. The
-    -- delivery ID must use the sequence owned by this exact column.
+    -- Match runtime types and nullability. Check defaults for columns
+    -- omitted by EnsureSource and EnqueuePart, including the owned sequence.
     IF EXISTS (
         SELECT FROM (VALUES
-            ('b24_sources'::regclass, 'next_offset', '0'),
-            ('b24_outbox'::regclass, 'seq', format('nextval(%L::regclass)',
+            ('b24_sources', 'source',       'text',        true,  NULL),
+            ('b24_sources', 'next_offset',  'bigint',      true,  '0'),
+            ('b24_sources', 'last_poll',    'timestamptz', false, NULL),
+            ('b24_dialogs', 'source',       'text',        true,  NULL),
+            ('b24_dialogs', 'id',           'text',        true,  NULL),
+            ('b24_dialogs', 'state',        'jsonb',       true,  NULL),
+            ('b24_dialogs', 'due',          'timestamptz', false, NULL),
+            ('b24_outbox',  'seq',          'bigint',      true,  format('nextval(%L::regclass)',
                 pg_get_serial_sequence('b24_outbox', 'seq')::regclass::text)),
-            ('b24_outbox'::regclass, 'status', '''queued''::text'),
-            ('b24_outbox'::regclass, 'attempts', '0'),
-            ('b24_outbox'::regclass, 'due', 'now()'),
-            ('b24_outbox'::regclass, 'created_at', 'now()')
-        ) AS required(tbl, col, expected)
+            ('b24_outbox',  'source',       'text',        true,  NULL),
+            ('b24_outbox',  'dialog',       'text',        true,  NULL),
+            ('b24_outbox',  'generation',   'bigint',      true,  NULL),
+            ('b24_outbox',  'kind',         'text',        true,  NULL),
+            ('b24_outbox',  'body',         'text',        true,  NULL),
+            ('b24_outbox',  'reply_id',     'bigint',      true,  NULL),
+            ('b24_outbox',  'command_id',   'bigint',      true,  NULL),
+            ('b24_outbox',  'requester',    'bigint',      true,  NULL),
+            ('b24_outbox',  'previous_seq', 'bigint',      false, NULL),
+            ('b24_outbox',  'status',       'text',        true,  '''queued''::text'),
+            ('b24_outbox',  'attempts',     'integer',     true,  '0'),
+            ('b24_outbox',  'due',          'timestamptz', true,  'now()'),
+            ('b24_outbox',  'published_id', 'bigint',      false, NULL),
+            ('b24_outbox',  'created_at',   'timestamptz', true,  'now()'),
+            ('b24_outbox',  'turn_no',      'bigint',      true,  NULL),
+            ('b24_outbox',  'template_id',  'uuid',        false, NULL)
+        ) AS required(tbl, col, typ, nonnull, expected)
         WHERE NOT EXISTS (
             SELECT FROM pg_attribute a
-            JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-            WHERE a.attrelid = required.tbl AND a.attname = required.col
-              AND pg_get_expr(d.adbin, d.adrelid) = required.expected
+            LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+            WHERE a.attrelid = to_regclass(required.tbl) AND a.attname = required.col
+              AND NOT a.attisdropped AND a.atttypid = required.typ::regtype
+              AND a.atttypmod = -1 AND a.attnotnull = required.nonnull
+              AND (required.expected IS NULL OR pg_get_expr(d.adbin, d.adrelid) = required.expected)
         )
     ) THEN
         RAISE EXCEPTION 'incomplete v0.1.0 connector schema' USING ERRCODE = 'B2401';
