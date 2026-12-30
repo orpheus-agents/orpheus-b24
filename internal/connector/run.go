@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/orpheus-agents/orpheus-b24/internal/bitrix24"
+	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
 )
 
 func (c *Connector) Run(parent context.Context) error {
@@ -42,8 +42,8 @@ func (c *Connector) Run(parent context.Context) error {
 		defer stop()
 		_ = conn.Close(closeCtx)
 	}()
-	var held bool
-	if err = lock.QueryRow(ctx, "SELECT pg_try_advisory_lock(hashtextextended($1,0))", c.source).Scan(&held); err != nil {
+	held, err := db.New(lock).TryLockBot(ctx, c.source)
+	if err != nil {
 		return err
 	}
 	if !held {
@@ -119,11 +119,7 @@ func (c *Connector) Run(parent context.Context) error {
 			if len(busy) >= 16 {
 				continue
 			}
-			rows, err := c.DB.Query(ctx, "SELECT id FROM b24_dialogs WHERE source=$1 AND due<=now() ORDER BY due,id LIMIT 32", c.source)
-			if err != nil {
-				return err
-			}
-			ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			ids, err := db.New(c.DB).DueDialogs(ctx, c.source)
 			if err != nil {
 				return err
 			}

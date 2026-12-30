@@ -39,23 +39,69 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	return db
 }
 
-func TestMigrateTwice(t *testing.T) {
+func TestMigrationRoundTrip(t *testing.T) {
 	db := testPool(t)
 	ctx := t.Context()
-	if err := Up(ctx, db); err != nil {
+	for _, step := range []struct {
+		direction string
+		version   int
+	}{
+		{"up", 1}, {"up", 1}, {"down", 0}, {"up", 1},
+	} {
+		if err := Run(ctx, db, step.direction); err != nil {
+			t.Fatal(step.direction, err)
+		}
+		var version int
+		if err := db.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil || version != step.version {
+			t.Fatalf("%s: version %d, want %d: %v", step.direction, version, step.version, err)
+		}
+		for _, name := range []string{
+			"b24_sources", "b24_dialogs", "b24_outbox", "b24_due", "b24_pending",
+			"b24_replies", "b24_active", "b24_outbox_age", "b24_outbox_dependency",
+		} {
+			var exists bool
+			if err := db.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", name).Scan(&exists); err != nil || exists != (step.version > 0) {
+				t.Fatalf("%s: %s exists=%t: %v", step.direction, name, exists, err)
+			}
+		}
+	}
+}
+
+// Keep the upgrade fixture identical to migrations/001.sql from tag v0.1.0.
+func TestUpgradeFromV010(t *testing.T) {
+	db := testPool(t)
+	ctx := t.Context()
+	schema, err := os.ReadFile("testdata/v0.1.0.sql")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(ctx, "insert into b24_sources(source,next_offset) values ('fixture', 33)"); err != nil {
+	if _, err := db.Exec(ctx, string(schema)); err != nil {
 		t.Fatal(err)
 	}
-	if err := Up(ctx, db); err != nil {
+	if _, err := db.Exec(ctx, `
+		INSERT INTO b24_sources(source,next_offset) VALUES ('bot',33);
+		INSERT INTO b24_dialogs(source,id,state) VALUES ('bot','chat','{"History":[{"Text":"hello"}]}');
+		INSERT INTO b24_outbox(source,dialog,generation,kind,body,reply_id,command_id,turn_no,template_id)
+		VALUES ('bot','chat',2,'answer','first',1,0,9,'b7f2360e-339c-42ea-805a-1e54b667af7f');
+		INSERT INTO b24_outbox(source,dialog,generation,kind,body,reply_id,command_id,previous_seq)
+		SELECT source,dialog,generation,kind,'second',0,0,seq FROM b24_outbox;`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(ctx, "SELECT turn_no FROM b24_outbox LIMIT 0"); err != nil {
-		t.Fatal(err)
-	}
-	var offset int
-	if err := db.QueryRow(ctx, "select next_offset from b24_sources where source='fixture'").Scan(&offset); err != nil || offset != 33 {
-		t.Fatal("cursor lost", offset, err)
+	for range 2 {
+		if err := Run(ctx, db, "up"); err != nil {
+			t.Fatal(err)
+		}
+		var preserved bool
+		err := db.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM b24_sources s JOIN b24_dialogs d USING (source)
+			JOIN b24_outbox a ON a.source=s.source AND a.dialog=d.id
+			JOIN b24_outbox b ON b.previous_seq=a.seq
+			WHERE s.next_offset=33 AND d.state #>> '{History,0,Text}'='hello'
+			AND a.body='first' AND b.body='second' AND a.status='queued' AND b.status='queued'
+			AND a.turn_no=9 AND a.template_id='b7f2360e-339c-42ea-805a-1e54b667af7f'
+		) AND (SELECT count(*) FROM goose_db_version WHERE version_id=1 AND is_applied)=1`).Scan(&preserved)
+		if err != nil || !preserved {
+			t.Fatal("lost unversioned data or incorrect migration history", err)
+		}
 	}
 }

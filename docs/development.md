@@ -13,6 +13,15 @@ From the repository root run both CI checks. The first run downloads tools and i
 Use `make fix gofix` to apply formatting and Go updates. Inspect the diff.
 Follow the [review process](../AGENTS.md#development-workflow) for each pull request.
 
+## PostgreSQL
+
+Edit queries in `internal/store/queries/`. Run `make generate` and commit
+the sqlc output in `internal/store/db/`. `make check` regenerates the
+bindings in a temporary directory and fails on a diff.
+
+Add numbered Goose migrations in `migrations/`. Test both directions
+with `make test` on disposable PostgreSQL. See [migration rules](../AGENTS.md#database-and-migrations).
+
 ## Test against Orpheus
 
 Use an isolated local API without a worker, with the `default` profile and

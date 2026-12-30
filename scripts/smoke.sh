@@ -30,7 +30,7 @@ for i in $(seq 1 30); do
   sleep 1
 done
 dsn='postgres://postgres:mock@b24-db:5432/postgres?sslmode=disable'
-docker run --rm --network "$prefix" -e DATABASE_URL="$dsn" "$image" migrate
+docker run --rm --network "$prefix" -e DATABASE_URL="$dsn" "$image" migrate up
 set -- --network "$prefix" -v "$tmp/assistant.md:/workflows/assistant.md:ro" \
   -v "$tmp/cert.pem:/cert.pem:ro" -e SSL_CERT_FILE=/cert.pem \
   -e LISTEN_ADDR=:8080 -e DATABASE_URL="$dsn" \

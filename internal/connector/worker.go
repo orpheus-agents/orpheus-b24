@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-b24/internal/localize"
 	"github.com/orpheus-agents/orpheus-b24/internal/orpheus"
+	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
@@ -43,10 +44,9 @@ func (c *Connector) step(ctx context.Context, id string) error {
 			// A replacement session snapshots history once. Wait for the
 			// sender to commit receipts from this conversation first.
 			if !s.active() && !s.reusable(w) && s.Turn > 0 {
-				var pending bool
-				err := x.tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM b24_outbox
-					WHERE source=$1 AND dialog=$2 AND generation=$3 AND kind='answer'
-					AND status IN ('queued','sending'))`, c.source, id, s.Generation).Scan(&pending)
+				pending, err := x.tx.PendingAnswer(ctx, db.PendingAnswerParams{
+					Source: c.source, Dialog: id, Generation: s.Generation,
+				})
 				if err != nil {
 					return err
 				}

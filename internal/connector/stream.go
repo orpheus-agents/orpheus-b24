@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-b24/internal/orpheus"
+	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
@@ -38,18 +39,13 @@ func (c *Connector) streams(parent context.Context) error {
 			active[id]()
 			delete(active, id)
 		case <-tick.C:
-			rows, err := c.DB.Query(ctx, `SELECT id,state->>'Session',state->>'Run',(state->>'Cursor')::bigint
-    FROM b24_dialogs WHERE source=$1 AND state ? 'Run'`, c.source)
+			runs, err := db.New(c.DB).ActiveRuns(ctx, c.source)
 			if err != nil {
 				return err
 			}
 			live := map[uuid.UUID]bool{}
-			for rows.Next() {
-				var sub subscription
-				if err := rows.Scan(&sub.dialog, &sub.session, &sub.run, &sub.cursor); err != nil {
-					rows.Close()
-					return err
-				}
+			for _, run := range runs {
+				sub := subscription{dialog: run.ID, session: run.SessionID, run: run.RunID, cursor: run.EventCursor}
 				live[sub.run] = true
 				if active[sub.run] != nil {
 					continue
@@ -65,9 +61,6 @@ func (c *Connector) streams(parent context.Context) error {
 					case <-ctx.Done():
 					}
 				})
-			}
-			if err := rows.Err(); err != nil {
-				return err
 			}
 			for id, stop := range active {
 				if !live[id] {

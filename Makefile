@@ -1,12 +1,29 @@
 export GOTOOLCHAIN := go1.27.5
+SQLC := sqlc/sqlc:1.31.1
 GOLANGCI := golangci/golangci-lint:v2.14.0
 GO_INPUTS := $(wildcard .golangci.yml go.mod go.sum cmd internal migrations)
 LINTER = docker run --rm -w /app -e GOTOOLCHAIN=local \
 	$(foreach path,$(GO_INPUTS),-v "$(CURDIR)/$(path):/app/$(path):$(ACCESS)")
 
 .PHONY: check lint test fix gofix
-check: lint test
+check: generate-check lint test
 	go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
+# Mount only the schema, query sources and output directory.
+SQLC_RUN = docker run --rm --user "$$(id -u):$$(id -g)" -w /app \
+	-v "$(CURDIR)/sqlc.yaml:/app/sqlc.yaml:ro" \
+	-v "$(CURDIR)/migrations:/app/migrations:ro" \
+	-v "$(CURDIR)/internal/store/queries:/app/internal/store/queries:ro" \
+	-v "$$out:/app/internal/store/db" $(SQLC) generate
+
+.PHONY: generate generate-check
+generate:
+	@mkdir -p internal/store/db
+	@out="$(CURDIR)/internal/store/db"; $(SQLC_RUN)
+
+generate-check:
+	@set -e; out=$$(mktemp -d); trap 'rm -r -- "$$out"' EXIT; \
+		$(SQLC_RUN); diff -ru internal/store/db "$$out"
 
 lint: ACCESS = ro
 lint:

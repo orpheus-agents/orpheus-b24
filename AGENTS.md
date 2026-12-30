@@ -41,6 +41,14 @@ Read [README.md](README.md).
   * If you pushed changes after rounds 1–6, request another review after resolving all threads. If it is unchanged, the completed review still applies.
   * Aim for a review with no findings. Limit each PR to 7 rounds, including the first review. After round 7, push only fixes for the remaining feedback and wait for CI to pass. Put any other changes in a separate PR.
 
+## Database and migrations
+
+* Use sqlc for database queries and Goose for migrations.
+* Edit SQL in `internal/store/queries/`, then run `make generate`; do not edit `internal/store/db/` by hand.
+* Keep data changes and DDL operations in separate migrations.
+* On live tables, build indexes concurrently in a separate nontransactional Goose migration. Add replacement CHECK constraints with `NOT VALID`, validate under the weaker lock, then drop the old constraint in a short catalog change.
+* Test new migrations in both directions against the test database.
+
 ## Documentation
 
 * Write in English.

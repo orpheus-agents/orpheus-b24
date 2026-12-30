@@ -238,16 +238,21 @@ func (c *Client) Validate(ctx context.Context) error {
 	return nil
 }
 
+const MaxPageSize = 100
+
 type Page struct {
 	Events     []Event
 	NextOffset int64
 	HasMore    bool
 }
 
-func (c *Client) Fetch(ctx context.Context, offset int64) (Page, error) {
+func (c *Client) Fetch(ctx context.Context, offset int64, limit int) (Page, error) {
+	if limit < 1 || limit > MaxPageSize {
+		return Page{}, errors.New("invalid event page limit")
+	}
 	// Only the next offset acknowledges a page. Shrink the same request
 	// without skipping events or raising the response size limit.
-	for limit := 100; ; limit /= 2 {
+	for ; ; limit /= 2 {
 		var p Page
 		err := c.call(ctx, "Event.get", map[string]any{"offset": offset, "limit": limit, "withUserEvents": false}, &p)
 		if cancelled := ctx.Err(); cancelled != nil {

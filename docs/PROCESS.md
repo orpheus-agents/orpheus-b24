@@ -9,6 +9,7 @@ The connector preserves the language of user input and agent output.
 
 Set `ORPHEUS_BASE_URL` to the server origin without `/api/v1`. Use HTTPS
 outside a trusted private network. Set `ORPHEUS_API_KEY` to the project key.
+Blank keys and ASCII control characters, including line breaks, are invalid.
 Use Orpheus 0.28.0 or later. Each workflow needs an active profile, an active
 account and a sandbox template that supports the profile's harness.
 
@@ -17,7 +18,8 @@ pass has a 30-second deadline. Each catalog response is limited to 1 MiB.
 
 ## Startup
 
-`check` validates workflow files, language and retention without network access.
+`check` validates workflow files, language, retention and the format of
+`ORPHEUS_API_KEY` if supplied. It needs no credentials or network access.
 `validate` checks the Orpheus catalog once and verifies the bot and its polling
 mode. `serve` retries temporary catalog and bot failures every five seconds,
 respecting longer portal cooldowns. Invalid settings stop startup.

@@ -14,6 +14,19 @@ docker compose exec b24-db psql -U bitrix24 -d bitrix24 -c "SELECT seq,kind,stat
 
 Compose maps host `127.0.0.1:8083` to container `:8080`. The standalone `LISTEN_ADDR` defaults to `127.0.0.1:8080`. Keep `/healthz`, `/readyz` and `/metrics` private.
 
+## Database migrations
+
+Use a dedicated PostgreSQL database. Compose runs `migrate up` before the
+connector starts. Goose serializes migrations with a PostgreSQL session lock
+and records each applied version in `goose_db_version`.
+
+When upgrading from v0.1.0, update the Compose file and image together.
+Keep the database volume. The first migration uses the existing tables,
+including pending deliveries and their delivery IDs.
+
+**Running `migrate down` rolls back one version. Reverting the first
+migration drops all three connector tables and their data.**
+
 ## Polling recovery
 
 `Event.get` starts with 100 events and a 20-second deadline per request.
@@ -22,11 +35,19 @@ The connector halves the limit down to one event on any of these failures.
 - A response exceeds 16 MiB.
 - The client times out waiting for headers or reading an HTTP 200 or 503 body.
 - The portal returns HTTP 503 with [`BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION`](https://apidocs.bitrix24.com/settings/performance/limits.html).
+- Saving a page of two or more events exceeds the database deadline.
 
 Look for `retrying smaller event page` in the logs. The reason and new limit
 identify the retry. It keeps the same offset and honors `Retry-After`.
 Other errors do not shrink the page. If a single event still fails, the
 poll loop backs off and starts a new fetch at the last committed offset.
+
+The connector allows 5 seconds to read the offset and 30 seconds to save
+the whole page, including waits for a database connection or lock.
+These limits exclude the Bitrix24 request. After a write timeout, the next
+poll reads from the last committed offset with half as many events.
+While events are waiting, each full page saved in under 15 seconds doubles
+the limit up to 100. Once the backlog clears, the limit resets to 100.
 
 PostgreSQL commits the events and `nextOffset` together. The next poll
 acknowledges them. Even an empty successful poll updates the timestamp.

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -46,21 +47,15 @@ func newMetrics() *metrics {
 func (c *Connector) sampleQueue(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	var pending, active, cancelling, queued int64
-	err := c.DB.QueryRow(ctx, `SELECT
-  COALESCE(sum(jsonb_array_length(NULLIF(state->'Queue','null'::jsonb))),0),
-  count(*) FILTER(WHERE state ? 'Run'),
-  count(*) FILTER(WHERE state->>'Cancel' IS NOT NULL),
-  (SELECT count(*) FROM b24_outbox WHERE source=$1 AND status='queued')
-  FROM b24_dialogs WHERE source=$1`, c.source).Scan(&pending, &active, &cancelling, &queued)
+	stats, err := db.New(c.DB).QueueStats(ctx, c.source)
 	if err != nil {
 		return err
 	}
 	m := c.metrics
-	m.pending.Set(float64(pending))
-	m.active.Set(float64(active))
-	m.cancelling.Set(float64(cancelling))
-	m.queued.Set(float64(queued))
+	m.pending.Set(float64(stats.Pending))
+	m.active.Set(float64(stats.Active))
+	m.cancelling.Set(float64(stats.Cancelling))
+	m.queued.Set(float64(stats.Queued))
 	m.sample.SetToCurrentTime()
 	return nil
 }
