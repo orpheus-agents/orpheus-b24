@@ -89,7 +89,7 @@ func TestSessionVersionOnReload(t *testing.T) {
 	if initial.Version == "" {
 		t.Fatal("missing workflow version or file hook")
 	}
-	permissions := load("allowed_user_ids: []", "allowed_user_ids: [1]", "send_commentary_messages: false", "send_commentary_messages: true")
+	permissions := load("allowed_user_ids: []", "allowed_user_ids: [1]", "send_commentary_messages: true", "send_commentary_messages: false")
 	if permissions.Version != initial.Version {
 		t.Fatal("access and progress settings should preserve the session")
 	}
@@ -180,6 +180,23 @@ func TestFileServiceIsPrivateAcrossWorkflows(t *testing.T) {
 		write("b.md", strings.Replace(other, "services: []", "services: [search]\nfiles:\n  service: portal", 1))
 		if _, err := Load(dir); err != nil {
 			t.Fatal("sharing the preparation service must be allowed", err)
+		}
+	}
+}
+
+func TestConversationSettings(t *testing.T) {
+	b, e := os.ReadFile("../../workflows/assistant.md")
+	if e != nil {
+		t.Fatal(e)
+	}
+	base := strings.Replace(string(b), "send_commentary_messages: true\n", "", 1)
+	w, err := parse([]byte(base))
+	if err != nil || w.MaxRuns != 10 || !w.Commentary || w.MaxTokens != 100_000_000 || w.ContextTokens != 100_000 || !w.StartOnMention || w.Bot.Type != "bot" {
+		t.Fatal("defaults", err)
+	}
+	for _, field := range []string{"max_concurrent_runs: 0", "initial_context_token_budget: 1", "message_batch_window: -1s", "group_context: true", "start_on_mention: false", "trigger_names: [Orpheus]", "env_from: [B24_BOT_TOKEN]", "env_from: [X, X]", "profile_by_tag: {fast: {}}"} {
+		if _, err := parse([]byte(strings.Replace(base, "services: []", field, 1))); err == nil {
+			t.Fatal(field)
 		}
 	}
 }

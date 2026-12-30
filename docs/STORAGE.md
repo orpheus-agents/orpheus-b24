@@ -81,7 +81,7 @@ answer. A separate failure notice with a safe error code stays out of history.
 
 After a disconnect, the connector checks the run over REST. A finished run exposes only the last answer part. The connector resumes the stream from its saved cursor to recover earlier parts and receipts. If the stream is still down, it reads the session event log over REST. PostgreSQL commits the final cursor, receipts and outgoing answer together. After a rollback, the connector reads from the last committed cursor.
 
-If the session becomes inaccessible, the connector sends any result confirmed during `/stop` together with saved answer parts. Without a confirmed result, it warns the chat. The next request starts a fresh session with up to 64 history entries or 128 KiB, whichever limit comes first.
+If the session becomes inaccessible, the connector sends any result confirmed during `/stop` together with saved answer parts. Without a confirmed result, it warns the chat. The next request starts a fresh session with [recent history](WORKFLOWS.md#sessions-and-history).
 
 If a workflow changes while a clarification is in flight, the connector
 checks delivery for senders who still have access, even after HTTP 202.

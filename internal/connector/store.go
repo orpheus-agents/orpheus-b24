@@ -87,6 +87,9 @@ func (c *Connector) load(ctx context.Context, tx *dialogTx, id string) (*change,
 	if err = json.Unmarshal(row.State, &x.s); err != nil {
 		return nil, err
 	}
+	if w := c.Routes.ByID[x.s.Workflow]; w != nil {
+		x.s.budget = w.ContextTokens
+	}
 	if x.s.key() != id {
 		return nil, errors.New("dialog identity mismatch")
 	}
@@ -337,8 +340,8 @@ func (c *Connector) recover(ctx context.Context) error {
 				}
 				// Queued requests retain the sender, even in a shared chat.
 				revoked := func(m bitrix24.Input) bool { return c.Routes.Resolve(m.Dialog, m.Author) != w }
-				s.Queue = slices.DeleteFunc(s.Queue, func(r request) bool { return revoked(r.Input) })
-				s.Follow = slices.DeleteFunc(s.Follow, func(f follow) bool { return revoked(f.Request.Input) })
+				s.Queue = slices.DeleteFunc(s.Queue, func(r request) bool { return r.any(revoked) })
+				s.Follow = slices.DeleteFunc(s.Follow, func(f follow) bool { return f.Request.any(revoked) })
 				// Acknowledgement permits a receipt lookup, never transfer to a different workflow revision.
 				for i := range s.Follow {
 					if s.Follow[i].Version != w.Version {
@@ -346,10 +349,14 @@ func (c *Connector) recover(ctx context.Context) error {
 					}
 				}
 				if p := s.Pending; p != nil {
-					if err := x.recoverPending(p, w.Version, revoked(p.Request.Input)); err != nil {
+					contextRevoked := p.Request.hasContext(func(h record) bool {
+						return !w.GroupContext || revoked(bitrix24.Input{Dialog: s.Dialog, Author: h.Author})
+					})
+					if err := x.recoverPending(p, w.Version, p.Request.any(revoked) || contextRevoked); err != nil {
 						return err
 					}
 				}
+				s.recheckContext(w, revoked)
 				if s.hasWork() || len(s.Follow) > 0 {
 					x.wakeForWork()
 				}
@@ -369,8 +376,10 @@ func (x *change) recoverPending(p *submission, version string, revoked bool) err
 	s.Pending = nil
 	switch {
 	case p.Unsent:
-		if !revoked {
-			s.Queue = slices.Insert(s.Queue, 0, p.Request)
+		for _, item := range slices.Backward(p.Request.items()) {
+			if x.c.Routes.Resolve(item.Input.Dialog, item.Input.Author) == x.c.Routes.Chat(s.Dialog) {
+				s.Queue = slices.Insert(s.Queue, 0, item)
+			}
 		}
 	case p.Op.RunID != uuid.Nil:
 		if !revoked {

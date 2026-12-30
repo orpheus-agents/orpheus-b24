@@ -43,6 +43,10 @@ func (c *Connector) step(ctx context.Context, id string) error {
 			}
 			do = func() error { return c.verify(ctx, id, f) }
 		case len(s.Queue) > 0:
+			if wait := time.Until(s.Queue[0].deadline(w)); wait > 0 {
+				x.wake(wait)
+				return nil
+			}
 			// A replacement session snapshots history once. Wait for the
 			// sender to commit receipts from this conversation first.
 			if !s.active() && !s.reusable(w) && s.Turn > 0 {
@@ -74,7 +78,13 @@ func (c *Connector) step(ctx context.Context, id string) error {
 			}
 			p, notice := s.prepare(w, c.Portal, c.messages)
 			if notice != "" || p != nil {
-				s.Queue = s.Queue[1:]
+				take := 1
+				if p != nil {
+					if len(s.Queue[0].More) == 0 {
+						take += len(p.Request.More)
+					}
+				}
+				s.Queue = s.Queue[take:]
 				x.wake(0)
 				if notice != "" {
 					return x.emit("notice", notice, 0)
@@ -326,7 +336,7 @@ func (c *Connector) verify(ctx context.Context, id string, f follow) error {
 			f.receipt(*m)
 		}
 		if f.Delivery == api.MessageDeliveryStatusDelivered {
-			s.rememberRequest(f.Request.Input)
+			s.rememberRequest(f.Request)
 			return nil
 		}
 		if f.Withdrawn || f.ReceiptOnly {

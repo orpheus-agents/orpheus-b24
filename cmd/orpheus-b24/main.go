@@ -111,6 +111,7 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	bot.BotType = b.Type
 	core, err := orpheus.New(os.Getenv("ORPHEUS_BASE_URL"), apiKey)
 	if err != nil {
 		return err

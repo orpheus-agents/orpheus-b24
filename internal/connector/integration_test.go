@@ -1125,11 +1125,11 @@ func TestLateClarificationsPrecedeAllAnswerParts(t *testing.T) {
 			t.Fatal(s.History)
 		}
 	}
-	for i := range 70 {
+	for i := range 262 {
 		s.remember(record{Turn: int64(i + 2), Role: "previous_request"})
 	}
 	s.remember(record{Turn: 1, Role: "previous_agent_answer", ID: 6})
-	if len(s.History) != 64 || s.History[0].Turn != 8 {
+	if len(s.History) != 256 || s.History[0].Turn != 8 {
 		t.Fatal("late receipt evicted newer context")
 	}
 }

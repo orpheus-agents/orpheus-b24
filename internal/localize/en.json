@@ -1,4 +1,6 @@
 {
+  "conflicting_tags": "Choose one profile in the first message.",
+  "target_removed": "The selected profile is no longer available. Start over with /new.",
   "show_ids": "Your ID: {{.UserID}}\nChat: {{.Chat}}",
   "help": "/id  Show your user and chat IDs\n/help  List commands\n/status  Show the task status and token usage\n/stop  Stop the task and clear the chat queue, keeping history\n/new  Reset the conversation for everyone in this chat",
   "status": "{{.Status}}{{if .Profile}}\nProfile: {{.Profile}}\nTokens: {{.Tokens}} / {{.Limit}}{{end}}",

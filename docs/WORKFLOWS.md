@@ -24,8 +24,48 @@ Each chat belongs to one workflow. All workflows in a process use the same bot.
 Set a unique `id`, a `revision` string, an active `profile` and a Linux `sandbox_template`. Use the [sample](../workflows/assistant.md).
 
 - `services` lists tools available directly to the agent.
-- `send_commentary_messages` enables progress messages (default off).
-- Defaults are 3600 seconds per run and 1,000,000 tokens per session. Override with `run_timeout_seconds` and `max_session_tokens`.
+- `send_commentary_messages` enables progress messages (default on).
+- Defaults are 3600 seconds per run and 100,000,000 tokens per session. Override with `run_timeout_seconds` and `max_session_tokens`.
+
+### Group discussion
+
+A regular `bot` sees addressed messages. For group discussion register a
+[`supervisor`](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/events/events.html)
+and set `bitrix24.type: supervisor` in each workflow. Check the group's
+privacy policy before enabling collection.
+
+```yaml
+group_context: true
+trigger_names: [Orpheus, Орфей]
+trigger_name_regex: 'ops-[0-9]+'
+start_on_mention: true
+message_batch_window: 2s
+```
+
+With `group_context` enabled, keep text from permitted participants since
+the last request. Discussion alone cannot start a task or select a profile.
+The agent receives author names, IDs and timestamps when available.
+Set `start_on_mention: false` to invoke on every eligible message.
+Default settings require a mention or reply and omit group discussion.
+
+The window starts at the first request. The default `0s` submits immediately.
+A positive duration groups consecutive requests into one run. During a run
+the connector submits a batch as one clarification with one receipt.
+
+### Select a profile
+
+```yaml
+profile_by_tag:
+  fast: {profile: quick}
+  deep: {profile: thorough, sandbox_template: large}
+env_from: [REGION]
+```
+
+The first request selects a profile and template until `/new`. A standalone
+`#fast` inherits the default template. Unknown tags have no effect. If two
+tags select different pairs, send the request again with one tag.
+Use only worker variable names allowed by Orpheus in `env_from`. Never list bot
+or service credentials. See [run limits and draining](PROCESS.md).
 
 ## Sessions and history
 
@@ -38,8 +78,8 @@ Run `docker compose restart connector` after editing a workflow.
 | You enable or disable downloads, or change the active file service, file limits or hook timeout | Start a new session with recent history. |
 | You send `/new` or move the chat to another workflow | Start without history. |
 
-Recent history includes up to 64 entries or 128 KiB of text, whichever
-limit comes first. Quotes count toward the limit. Removing or moving a chat
+The connector keeps up to 256 entries within `initial_context_token_budget`
+(default 100,000 tokens, estimated at three bytes each). Quotes count toward the limit. Removing or moving a chat
 or sending `/new` clears the queue and history and requests cancellation.
 
 ## Incoming files

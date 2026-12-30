@@ -23,6 +23,7 @@ import (
 
 type Client struct {
 	base, token string
+	BotType     string
 	ID          int64
 	Portal      string
 	http        *http.Client
@@ -40,7 +41,7 @@ func New(webhook, token string, id int64) (*Client, error) {
 		return nil, errors.New("invalid Bitrix24 webhook, token or bot ID")
 	}
 	return &Client{
-		base:  strings.TrimRight(u.String(), "/") + "/imbot.v2.",
+		BotType: "bot", base: strings.TrimRight(u.String(), "/") + "/imbot.v2.",
 		token: token, ID: id, Portal: strings.ToLower(u.Host), gap: 500 * time.Millisecond,
 		blocked: make(map[string]time.Time),
 		http:    &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
@@ -232,8 +233,8 @@ func (c *Client) Validate(ctx context.Context) error {
 	if err := c.call(ctx, "Bot.get", map[string]any{}, &result); err != nil {
 		return err
 	}
-	if result.Bot.ID != c.ID || result.Bot.EventMode != "fetch" || result.Bot.Type != "bot" {
-		return errors.New("expected owned bot with matching ID, type bot and eventMode fetch")
+	if result.Bot.ID != c.ID || result.Bot.EventMode != "fetch" || result.Bot.Type != c.BotType {
+		return errors.New("expected owned bot with matching ID, configured type and eventMode fetch")
 	}
 	return nil
 }

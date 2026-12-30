@@ -612,3 +612,46 @@ func TestBotCheckDistinguishesInvalidBodyFromInterruption(t *testing.T) {
 		})
 	}
 }
+
+func TestOrdinaryTags(t *testing.T) {
+	for _, s := range []string{"https://test/#deep", "[quote][quote]#deep[/quote] #fast[/quote]", "[code] #deep [/code]", "` #deep `", "[see #deep](url)", "text#fast", "\\#fast", "[USER=10]#fast[/USER]"} {
+		if tags := Tags(s); len(tags) > 0 {
+			t.Fatal(s, tags)
+		}
+	}
+	if tags := Tags("x #FAST, #deep."); len(tags) != 2 || tags[0] != "fast" || tags[1] != "deep" {
+		t.Fatal(tags)
+	}
+}
+
+func TestOnlyProseCanRoute(t *testing.T) {
+	const mention = "[USER=42]Bot[/USER]"
+	for _, body := range []string{
+		"~~~go\n#fast " + mention + "\n~~~",
+		"``example ` #fast " + mention + "``",
+		"[see #fast " + mention + "](https://example.org)",
+		"> #fast " + mention,
+		"    #fast " + mention,
+		"[URL=https://example.org]#fast " + mention + "[/URL]",
+	} {
+		if addressed(body, 42) || len(Tags(body)) != 0 {
+			t.Errorf("routed %q", body)
+		}
+	}
+	for _, body := range []string{"#FAST", "x (#fast)", "**#fast**", "[USER=42]Bot[/USER] #fast", "[quote] #other [/quote] #fast", "x\u00a0#fast…"} {
+		if got := Tags(body); len(got) != 1 || got[0] != "fast" {
+			t.Errorf("%q: %v", body, got)
+		}
+	}
+}
+
+func TestOpeningIgnoresMarkdown(t *testing.T) {
+	for _, body := range []string{"    Orpheus do it", "> Orpheus do it", "\nOrpheus do it", "`code` Orpheus", "[quote]Orpheus[/quote]", "[Orpheus](https://example.org)"} {
+		if Opening(body) != "" {
+			t.Errorf("accepted %q", body)
+		}
+	}
+	if got := Opening(" Orpheus, run\nnext"); got != "Orpheus, run" {
+		t.Fatal(got)
+	}
+}

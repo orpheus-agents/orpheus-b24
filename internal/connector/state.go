@@ -13,18 +13,22 @@ import (
 	"github.com/orpheus-agents/orpheus-b24/internal/config"
 	"github.com/orpheus-agents/orpheus-b24/internal/localize"
 	"github.com/orpheus-agents/orpheus-b24/internal/orpheus"
-	"github.com/orpheus-agents/orpheus-b24/internal/sandbox"
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
 type request struct {
 	Received    int64
+	Context     []record  `json:",omitempty"`
+	More        []request `json:",omitempty"`
 	Input       bitrix24.Input
 	Transferred bool
 }
 
 type record struct {
 	Role, Text string
+	Name       string  `json:",omitempty"`
+	Sent       int64   `json:",omitempty"`
+	Files      []int64 `json:",omitempty"`
 	ID, Author int64
 	Turn       int64
 }
@@ -71,12 +75,13 @@ func (s *state) answerText(final *api.Message) string {
 }
 
 type submission struct {
-	Op               orpheus.Operation
-	Request          request
-	Version, Profile string
-	MaxTokens        int64
-	Attempts         int
-	Unsent           bool // Only true until the first dispatch transaction commits.
+	Op        orpheus.Operation
+	Request   request
+	Version   string
+	Target    config.Target
+	MaxTokens int64
+	Attempts  int
+	Unsent    bool // Only true until the first dispatch transaction commits.
 }
 
 type follow struct {
@@ -108,6 +113,7 @@ func (f *follow) receipt(m api.Message) {
 
 type state struct {
 	Workflow, Dialog  string
+	Choice            config.Target
 	Generation        int64
 	Turn              int64
 	Version           string
@@ -126,6 +132,8 @@ type state struct {
 	Completion        *api.Run `json:",omitempty"`
 	Anchor            int64
 	History           []record
+	Discussion        []record `json:",omitempty"`
+	budget            int
 	Queue             []request
 	Pending           *submission
 	Follow            []follow
@@ -166,20 +174,14 @@ func (s *state) remember(rec record) {
 	i := len(s.History)
 	for i > 0 {
 		prev := s.History[i-1]
-		if prev.Turn < rec.Turn || prev.Turn == rec.Turn && (rec.Role == "previous_agent_answer" || prev.Role == "previous_request") {
+		if prev.Turn < rec.Turn || prev.Turn == rec.Turn && (rec.Role == "previous_agent_answer" || prev.Role != "previous_agent_answer") {
 			break
 		}
 		i--
 	}
 	s.History = slices.Insert(s.History, i, rec)
-	size := 0
-	for i, v := range slices.Backward(s.History) {
-		size += len(v.Text)
-		if size > 128<<10 || len(s.History)-i > 64 {
-			s.History = s.History[i+1:]
-			break
-		}
-	}
+	s.History = fitContext(s.History, s.budget)
+
 }
 
 func (s *state) key() string { return s.Workflow + "/" + s.Dialog }
@@ -226,24 +228,14 @@ func (s *state) stop(reset bool) {
 		s.Run = uuid.Nil
 		s.Answers = nil
 		s.LastProgress = uuid.Nil
+		s.Choice = config.Target{}
 		s.Generation++
 		s.Anchor = 0
 		s.History = nil
+		s.Discussion = nil
 		s.dropSession()
 		s.Status = ""
 	}
-}
-
-func render(role string, id, author int64, dialog, text, manifest string) string {
-	// The header consists of trusted enums and validated decimal IDs only.
-	h := fmt.Sprintf("---\nrole: %s\nid: %d\ndialog_id: %q\n", role, id, dialog)
-	if author != 0 {
-		h += fmt.Sprintf("sender_id: %d\n", author)
-	}
-	if manifest != "" {
-		h += "file_manifest: " + manifest + "\n"
-	}
-	return h + "---\n" + text
 }
 
 func (s *state) reusable(w *config.Workflow) bool {
@@ -252,17 +244,22 @@ func (s *state) reusable(w *config.Workflow) bool {
 
 // A nonempty notice rejects the input. A nil submission without a notice waits.
 func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalog) (*submission, string) {
-	req := s.Queue[0]
+	req := s.batch(w)
 	m := req.Input
-	if len(m.Files) > 0 && w.BeforeRun == "" {
+	count := req.fileCount()
+	if count > 0 && w.BeforeRun == "" {
 		return nil, lang.Text("files_disabled")
 	}
-	if len(m.Files) > w.Files.MaxCount {
+	if count > w.Files.MaxCount {
 		return nil, lang.Format("files_limit", localize.Data{Limit: int64(w.Files.MaxCount)})
+	}
+	target, problem := s.selectTarget(w, m.Text)
+	if problem != "" {
+		return nil, lang.Text(problem)
 	}
 	reusable := s.reusable(w)
 	if s.active() {
-		if !reusable || s.Status != api.RunStatusRunning || s.Stopped || len(m.Files) > 0 {
+		if !reusable || s.Status != api.RunStatusRunning || s.Stopped || count > 0 {
 			return nil, ""
 		}
 	} else if !reusable {
@@ -274,8 +271,10 @@ func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalo
 		ExternalKey: fmt.Sprintf("%s/%d/%s/%d", portal, w.Bot.ID, s.key(), s.Generation),
 	}
 	key := op.Key.String()
-	manifest := fileManifest(w, portal, key, m)
-	messages := s.messages(m, key, manifest.Path())
+	messages, manifest := s.messages(w, portal, key, req)
+	if len(messages) == 0 {
+		return nil, lang.Text("too_large")
+	}
 	var body any
 	if s.active() {
 		body = api.SendMessage{Messages: messages}
@@ -298,7 +297,7 @@ func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalo
 			body = api.CreateSession{
 				Namespace: &op.Namespace, ExternalKey: &op.ExternalKey, AllowMultipleRuns: new(true),
 				InputFingerprint: &key, Messages: messages, Env: env, Services: services,
-				Configuration: sessionConfig(w),
+				Configuration: sessionConfig(w, target),
 			}
 		}
 	}
@@ -310,11 +309,14 @@ func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalo
 		return nil, lang.Text("too_large")
 	}
 	op.Body = data
-	return &submission{Unsent: true, Op: op, Request: req, Version: w.Version, Profile: w.Profile, MaxTokens: w.MaxTokens}, ""
+	return &submission{Unsent: true, Op: op, Request: req, Version: w.Version, Target: target, MaxTokens: w.MaxTokens}, ""
 }
 
-func sessionConfig(w *config.Workflow) api.ConfigurationInput {
-	box := api.SandboxInput{Template: w.Template}
+func sessionConfig(w *config.Workflow, target config.Target) api.ConfigurationInput {
+	box := api.SandboxInput{Template: target.Template}
+	if len(w.EnvFrom) > 0 {
+		box.EnvFrom = &w.EnvFrom
+	}
 	if len(w.Services) > 0 {
 		box.Services = &w.Services
 	}
@@ -323,36 +325,11 @@ func sessionConfig(w *config.Workflow) api.ConfigurationInput {
 		hooks = &api.HooksInput{BeforeRun: &w.BeforeRun, TimeoutSeconds: &w.HookTimeout}
 	}
 	return api.ConfigurationInput{
-		Agent:   api.AgentInput{Profile: w.Profile, Instructions: &w.Instructions},
+		Agent:   api.AgentInput{Profile: target.Profile, Instructions: &w.Instructions},
 		Sandbox: box,
 		Hooks:   hooks,
 		Limits:  &api.LimitsInput{RunTimeoutSeconds: &w.Timeout, MaxSessionTokens: &w.MaxTokens},
 	}
-}
-
-func fileManifest(w *config.Workflow, portal, key string, m bitrix24.Input) sandbox.Manifest {
-	if w.BeforeRun == "" {
-		return sandbox.Manifest{}
-	}
-	manifest := sandbox.Manifest{
-		Portal: portal, Bot: w.Bot.ID, Batch: key, MaxFile: w.Files.MaxFile, MaxBatch: w.Files.MaxBatch,
-		Files: make([]sandbox.File, len(m.Files)),
-	}
-	for i, id := range m.Files {
-		manifest.Files[i] = sandbox.File{Message: m.ID, ID: id}
-	}
-	return manifest
-}
-
-func (s *state) messages(m bitrix24.Input, key, ref string) []api.TextMessage {
-	var messages []api.TextMessage
-	if s.Session == uuid.Nil {
-		for _, h := range s.History {
-			messages = append(messages, api.TextMessage{Text: render(h.Role, h.ID, h.Author, s.Dialog, h.Text, "")})
-		}
-	}
-	messages = append(messages, api.TextMessage{ExternalKey: &key, Text: render("request", m.ID, m.Author, m.Dialog, requestText(m), ref)})
-	return messages
 }
 
 func requestText(m bitrix24.Input) string {
@@ -361,10 +338,6 @@ func requestText(m bitrix24.Input) string {
 	}
 	quote, _ := json.Marshal(m.Quote)
 	return fmt.Sprintf("%s\n\n> Quoted message %d, author %d: %s", m.Text, m.Reply, m.ReplyAuthor, quote)
-}
-
-func (s *state) rememberRequest(m bitrix24.Input) {
-	s.remember(record{"previous_request", requestText(m), m.ID, m.Author, s.Turn})
 }
 
 func (s *state) accept(p *submission, a api.Accepted) {
@@ -381,13 +354,14 @@ func (s *state) accept(p *submission, a api.Accepted) {
 	s.Status = api.RunStatusAccepted
 	s.Stopped = false
 	s.Version = p.Version
-	s.Profile = p.Profile
+	s.Profile = p.Target.Profile
+	s.Choice = p.Target
 	s.MaxTokens = p.MaxTokens
 	s.RunTokens = 0
 	s.LastProgress = uuid.Nil
 	s.Answers = nil
 	s.Anchor = p.Request.Input.ID
-	s.rememberRequest(p.Request.Input)
+	s.rememberRequest(p.Request)
 }
 
 func (s *state) observeRun(r api.Run) {
@@ -445,4 +419,32 @@ func (s *state) finish(r api.Run, lang *localize.Catalog) string {
 		return answer
 	}
 	return lang.Text("empty")
+}
+
+func (s *state) selectTarget(w *config.Workflow, text string) (config.Target, string) {
+	base := config.Target{Profile: w.Profile, Template: w.Template}
+	if s.Choice.Profile != "" {
+		if !slices.Contains(w.Targets(), s.Choice) {
+			return config.Target{}, "target_removed"
+		}
+		return s.Choice, ""
+	}
+	if len(w.ProfileByTag) == 0 {
+		return base, ""
+	}
+	var selected config.Target
+	for _, tag := range bitrix24.Tags(text) {
+		target, found := w.ProfileByTag[tag]
+		if !found {
+			continue
+		}
+		if selected.Profile != "" && selected != target {
+			return config.Target{}, "conflicting_tags"
+		}
+		selected = target
+	}
+	if selected.Profile != "" {
+		return selected, ""
+	}
+	return base, ""
 }
