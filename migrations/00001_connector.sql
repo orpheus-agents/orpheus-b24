@@ -17,16 +17,29 @@ BEGIN
     -- query can resolve a table later on search_path. Require both to agree.
     IF EXISTS (
         SELECT FROM (VALUES
-            ('b24_sources', ARRAY['source', 'next_offset', 'last_poll']),
-            ('b24_dialogs', ARRAY['source', 'id', 'state', 'due']),
-            ('b24_outbox', ARRAY['seq', 'source', 'dialog', 'generation', 'kind', 'body',
+            ('b24_sources', ARRAY['source'], ARRAY['next_offset', 'last_poll']),
+            ('b24_dialogs', ARRAY['source', 'id'], ARRAY['state', 'due']),
+            ('b24_outbox', ARRAY['seq'], ARRAY['source', 'dialog', 'generation', 'kind', 'body',
                 'reply_id', 'command_id', 'requester', 'previous_seq', 'status', 'attempts',
                 'due', 'published_id', 'created_at', 'turn_no', 'template_id'])
-        ) AS required(tbl, cols)
+        ) AS required(tbl, key_cols, cols)
         WHERE NOT EXISTS (
             SELECT FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace
             WHERE t.oid = to_regclass(required.tbl) AND t.relkind = 'r'
               AND n.nspname = current_schema()
+              -- Match the full unique key in either order. INCLUDE columns
+              -- do not enforce uniqueness and cannot replace a key column.
+              AND EXISTS (
+                  SELECT FROM pg_index i
+                  WHERE i.indrelid = t.oid AND i.indisunique AND i.indisvalid AND i.indimmediate
+                    AND i.indpred IS NULL AND i.indnkeyatts = cardinality(required.key_cols)
+                    AND required.key_cols <@ ARRAY(
+                        SELECT a.attname::text
+                        FROM unnest(i.indkey) WITH ORDINALITY AS k(num, pos)
+                        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.num
+                        WHERE k.pos <= i.indnkeyatts AND a.attnotnull AND NOT a.attisdropped
+                    )
+              )
               AND required.cols <@ ARRAY(
                   SELECT attname::text FROM pg_attribute
                   WHERE attrelid = t.oid AND attnum > 0 AND NOT attisdropped

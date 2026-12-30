@@ -96,7 +96,15 @@ func requireRejectedBaseline(t *testing.T, db *pgxpool.Pool) {
 }
 
 func TestIncompleteBaseline(t *testing.T) {
+	const dropDialogKey = "ALTER TABLE b24_dialogs DROP CONSTRAINT b24_dialogs_pkey CASCADE"
 	for _, change := range []string{
+		"ALTER TABLE b24_sources DROP CONSTRAINT b24_sources_pkey CASCADE",
+		"ALTER TABLE b24_outbox DROP CONSTRAINT b24_outbox_pkey",
+		dropDialogKey,
+		dropDialogKey + "; ALTER TABLE b24_dialogs ADD UNIQUE (source, id) DEFERRABLE",
+		dropDialogKey + "; CREATE UNIQUE INDEX replacement ON b24_dialogs(source, id) WHERE due IS NULL",
+		dropDialogKey + "; CREATE UNIQUE INDEX replacement ON b24_dialogs(source, id, due)",
+		dropDialogKey + "; CREATE UNIQUE INDEX replacement ON b24_dialogs(source, due) INCLUDE (id)",
 		"DROP INDEX b24_pending",
 		"ALTER TABLE b24_outbox ALTER COLUMN seq DROP DEFAULT",
 		"ALTER TABLE b24_outbox ALTER COLUMN seq SET DEFAULT 1",
@@ -121,6 +129,21 @@ func TestIncompleteBaseline(t *testing.T) {
 			}
 			requireRejectedBaseline(t, db)
 		})
+	}
+}
+
+func TestEquivalentDialogKey(t *testing.T) {
+	db := testPool(t)
+	installV010(t, db)
+	ctx := t.Context()
+	if _, err := db.Exec(ctx, `
+		ALTER TABLE b24_dialogs DROP CONSTRAINT b24_dialogs_pkey CASCADE;
+		CREATE UNIQUE INDEX replacement ON b24_dialogs(id, source) INCLUDE (due);
+		ALTER TABLE b24_outbox ADD FOREIGN KEY (source, dialog) REFERENCES b24_dialogs(source, id)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(ctx, db, "up"); err != nil {
+		t.Fatal(err)
 	}
 }
 

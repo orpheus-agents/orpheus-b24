@@ -39,6 +39,9 @@ creating tables, even when the previous schema is absent from the search path.
 Compare tables, column defaults and indexes with the
 [v0.1.0 schema](../migrations/testdata/v0.1.0.sql).
 Recover missing tables or columns and their data from a backup.
+Check that `b24_sources(source)`, `b24_dialogs(source, id)` and
+`b24_outbox(seq)` have non-null keys with immediate uniqueness across
+all rows. Resolve duplicates before restoring a missing unique index.
 Restore any missing defaults. The default for `b24_outbox.seq` must call
 `nextval` on the sequence owned by that column. Check its current value
 against existing delivery IDs before resuming writes.
