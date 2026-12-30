@@ -9,7 +9,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 session = str(uuid.uuid4())
 run = str(uuid.uuid4())
 message = str(uuid.uuid4())
-state = {"posts": 0, "answers": 0, "committed": False}
+state = {"posts": 0, "answers": 0, "committed": False, "replays": 0}
+published = {}
 bot_checks = 0
 
 
@@ -90,8 +91,16 @@ class Mock(BaseHTTPRequestHandler):
         elif self.path.endswith("Chat.Message.send"):
             assert data["botToken"] == "mock-bot"
             assert data["dialogId"] == "12" and data["fields"]["message"] == "B24_OK"
-            state["answers"] += 1
-            result = {"id": 17}
+            delivery = data["fields"]["templateId"]
+            identity = uuid.UUID(delivery)
+            assert identity.version == 4 and str(identity) == delivery
+            if delivery not in published:
+                # The portal saved the message, but the client never got its ID.
+                state["answers"] += 1
+                published[delivery] = 17
+                return self.send({"result": {}})
+            state["replays"] += 1
+            result = {"id": published[delivery]}
         else:
             return self.send({}, 404)
         self.send({"result": result})

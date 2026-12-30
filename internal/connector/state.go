@@ -180,6 +180,13 @@ func (s *state) remember(rec record) {
 
 func (s *state) key() string { return s.Workflow + "/" + s.Dialog }
 
+// Keep the original key for stream and history receipts, never for a new POST.
+func (s *state) withdrawClarification(p *submission) {
+	op := p.Op
+	op.Body = nil
+	s.Follow = append(s.Follow, follow{Op: op, Request: p.Request, Withdrawn: true})
+}
+
 func (s *state) stop(reset bool) {
 	if s.Cancel == nil && s.Completion == nil {
 		if s.active() {
@@ -200,9 +207,7 @@ func (s *state) stop(reset bool) {
 			s.Follow[i].Withdrawn = true
 		}
 		if p := s.Pending; p != nil && !p.Unsent && p.Op.RunID != uuid.Nil {
-			op := p.Op
-			op.Body = nil
-			s.Follow = append(s.Follow, follow{Op: op, Request: p.Request, Withdrawn: true})
+			s.withdrawClarification(p)
 		}
 	}
 	// Keep only a run creation awaiting acceptance. A clarification targets

@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS b24_outbox (
     FOREIGN KEY(source,dialog) REFERENCES b24_dialogs
 );
 ALTER TABLE b24_outbox ADD COLUMN IF NOT EXISTS turn_no bigint NOT NULL DEFAULT 0;
+ALTER TABLE b24_outbox ADD COLUMN IF NOT EXISTS template_id uuid;
 CREATE INDEX IF NOT EXISTS b24_pending ON b24_outbox(source,seq) WHERE status IN ('queued','sending');
 CREATE INDEX IF NOT EXISTS b24_replies ON b24_outbox(source,dialog,generation,published_id) WHERE published_id IS NOT NULL;
 

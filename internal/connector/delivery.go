@@ -11,6 +11,8 @@ import (
 	"github.com/orpheus-agents/orpheus-b24/internal/bitrix24"
 )
 
+const maxSendAttempts = 3
+
 type publication struct {
 	seq, gen, requester, turn int64
 	dialog, kind              string
@@ -18,15 +20,14 @@ type publication struct {
 	msg                       bitrix24.Outgoing
 }
 
-// One sender serves one bot. A retry holds the chat queue. A missing
-// receipt discards just the remaining parts of that reply, even after restart.
+// One sender serves one bot. Keep later parts behind the retrying part.
 func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 	var p publication
 	var discarded bool
 	err := pgx.BeginFunc(ctx, c.DB, func(tx pgx.Tx) error {
 		var ready bool
 		err := tx.QueryRow(ctx, `
-   SELECT o.seq,o.dialog,o.generation,o.kind,o.body,o.reply_id,o.command_id,o.attempts,o.requester,o.turn_no,
+   SELECT o.seq,o.dialog,o.generation,o.kind,o.body,o.reply_id,o.command_id,o.attempts,o.requester,o.turn_no,coalesce(o.template_id::text,''),
           o.previous_seq IS NULL OR EXISTS (
               SELECT FROM b24_outbox prior WHERE prior.seq=o.previous_seq AND prior.status='sent')
    FROM b24_outbox o
@@ -34,7 +35,7 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
     AND NOT EXISTS (SELECT FROM b24_outbox a WHERE a.source=o.source AND a.dialog=o.dialog
        AND a.seq<o.seq AND a.status IN ('queued','sending'))
    ORDER BY o.seq LIMIT 1`, c.source).Scan(&p.seq, &p.dialog, &p.gen, &p.kind,
-			&p.msg.Text, &p.msg.ReplyID, &p.msg.CommandID, &p.attempt, &p.requester, &p.turn, &ready)
+			&p.msg.Text, &p.msg.ReplyID, &p.msg.CommandID, &p.attempt, &p.requester, &p.turn, &p.msg.TemplateID, &ready)
 		if err != nil {
 			return err
 		}
@@ -88,19 +89,23 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 	if sendErr != nil {
 		c.metrics.failures.Inc()
 		status = "unknown"
+		canRetry := p.attempt+1 < maxSendAttempts
 		if errors.As(sendErr, &apiErr) {
 			switch {
-			case apiErr.Retry > 0 && p.attempt < 2:
+			case apiErr.Retry > 0 && canRetry:
 				delay = max(apiErr.Retry, time.Second<<p.attempt)
 				status = "queued"
-			case apiErr.Code == "MESSAGE_NOT_FOUND" && apiErr.Status == 400 && p.msg.ReplyID > 0 && strings.HasPrefix(p.msg.DialogID, "chat") && p.attempt < 2:
-				// The portal rejected the quote. Retry the same part in the same
-				// chat without it. Never replay a send with an uncertain receipt.
+			case apiErr.Code == "MESSAGE_NOT_FOUND" && apiErr.Status == 400 && p.msg.ReplyID > 0 && strings.HasPrefix(p.msg.DialogID, "chat") && canRetry:
+				// The portal rejected the quote. Retry the same part without it.
 				p.msg.ReplyID = 0
 				status = "queued"
-			case apiErr.Status < 500 || apiErr.Retry > 0:
+			case apiErr.Status < 500 && apiErr.Status != 408 || apiErr.Retry > 0:
 				status = "failed"
 			}
+		}
+		if status == "unknown" && p.msg.TemplateID != "" && canRetry {
+			delay = time.Second << p.attempt
+			status = "queued"
 		}
 		slog.Warn("Bitrix24 publication", "seq", p.seq, "status", status, "error", sendErr)
 	}

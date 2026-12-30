@@ -15,14 +15,23 @@ import (
 )
 
 func TestBotAndSending(t *testing.T) {
+	const template = "982330fc-3ab5-4c80-a69b-e495de900a60"
 	var reply string
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var data map[string]any
 		if !strings.HasPrefix(r.URL.Path, "/rest/1/test_webhook/imbot.v2.") || r.Method != "POST" || json.NewDecoder(r.Body).Decode(&data) != nil || data["botToken"] != "private" || data["botId"] != float64(42) {
 			t.Error("wrong credentials or method")
 		}
-		if strings.HasSuffix(r.URL.Path, "Command.answer") && data["commandId"] != float64(51) {
-			t.Error("missing command id")
+		fields, _ := data["fields"].(map[string]any)
+		switch {
+		case strings.HasSuffix(r.URL.Path, "Command.answer"):
+			if _, found := fields["templateId"]; found || data["commandId"] != float64(51) {
+				t.Error("unexpected command parameters")
+			}
+		case strings.HasSuffix(r.URL.Path, "Chat.Message.send"):
+			if fields["templateId"] != template {
+				t.Error("lost message templateId")
+			}
 		}
 		_, _ = fmt.Fprint(w, reply)
 	}))
@@ -43,7 +52,7 @@ func TestBotAndSending(t *testing.T) {
 		t.Fatal(e)
 	}
 	reply = `{"result":{"id":55}}`
-	msg := Outgoing{DialogID: "chat1", ReplyID: 7, Text: "text"}
+	msg := Outgoing{DialogID: "chat1", ReplyID: 7, Text: "text", TemplateID: template}
 	if id, err := cl.SendReserved(ctx, msg); err != nil || id != 55 {
 		t.Fatal(id, err)
 	}

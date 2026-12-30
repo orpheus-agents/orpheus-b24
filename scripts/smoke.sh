@@ -46,7 +46,8 @@ set -- "$@" -e B24_BOT_TOKEN=mock-bot
 docker run --rm "$@" "$image" validate
 docker run -d --name "$prefix-app" --network-alias connector "$@" "$image" serve >/dev/null
 for i in $(seq 1 22); do
-  if docker exec "$prefix-api" python -c 'import json,urllib.request,sys;state=json.load(urllib.request.urlopen("http://127.0.0.1:8000/state"));sys.exit(state != dict(posts=1,answers=1,committed=True))'; then
+  if docker exec "$prefix-api" python -c 'import json,urllib.request,sys;state=json.load(urllib.request.urlopen("http://127.0.0.1:8000/state"));sys.exit(state != dict(posts=1,answers=1,committed=True,replays=1))' &&
+     [ "$(docker exec "$prefix-db" psql -U postgres -Atc "SELECT count(*) FROM b24_outbox WHERE status='sent' AND published_id=17 AND attempts=2")" = 1 ]; then
     docker exec "$prefix-app" /orpheus-b24 healthcheck
     docker stop --time 10 "$prefix-app" >/dev/null
     test "$(docker inspect --format '{{.State.ExitCode}}' "$prefix-app")" = 0

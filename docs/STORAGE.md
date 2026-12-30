@@ -9,10 +9,22 @@ docker compose exec b24-db psql -U bitrix24 -d bitrix24 -c "SELECT seq,kind,stat
 |---|---|
 | Startup fails | Check migrations, bot ownership and duplicate instances. The PostgreSQL lock applies only to one database. |
 | No events | Check `orpheus_b24_last_poll_timestamp_seconds` on `/metrics`. Events may expire after 24 hours. |
-| Missing reply | Check the chat before resending. Lost receipts and interrupted sends become `unknown`. Unconfirmed parts block the rest of that reply. |
+| Missing reply | Check [delivery recovery](#delivery-recovery) and the outbox status before resending. |
 | Missing file | Check the [download manifest](WORKFLOWS.md#incoming-files). |
 
 Compose maps host `127.0.0.1:8083` to container `:8080`. The standalone `LISTEN_ADDR` defaults to `127.0.0.1:8080`. Keep `/healthz`, `/readyz` and `/metrics` private.
+
+## Delivery recovery
+
+| Bitrix24 method | Duplicate protection | After a crash or lost receipt |
+|---|---|---|
+| `Chat.Message.send` (including group commands) | The outbox stores one UUIDv4 per part. Bitrix24 returns the original message ID for the same `fields.templateId`. | Retry with the same UUID after checking the chat generation and access. |
+| `Command.answer` (private commands) | No documented duplicate protection. | Mark the outcome `unknown`. Check the chat before repeating the command. |
+
+Each part has at most three attempts, including retries after rate limits.
+An interrupted send without a stored UUID or with no attempts left stays
+`unknown`. Check the chat before resending. Later parts wait for a receipt
+and are discarded if the preceding part ends as `failed` or `unknown`.
 
 ## Sessions and cancellation
 
@@ -25,6 +37,7 @@ If the session becomes inaccessible, the connector sends any result confirmed du
 - Delivery receipts and usage can follow the completion event. After a disconnect, the connector reconnects once, then checks the event log. If both fail, it sends the completed answer and checks history for missing receipts. It accounts for late usage when the session resumes.
 - If Orpheus confirms a run finished before receiving a clarification, the connector queues the clarification once, ahead of later requests. A cancelled or failed run never triggers this transfer.
 - If the session disappears during a clarification, the connector keeps the original request and idempotency key until Orpheus confirms or rejects it.
+- If a workflow changes after a clarification was sent, the connector checks the original delivery receipt for users who still have access. It restores confirmed text in the next session without resubmitting the clarification.
 - If a run finishes before `/stop` takes effect, the connector reads the remaining events and sends the assembled answer once. `/new` drops queued replies in that chat, including `/id` requests made before access was granted. Bitrix24 may still deliver a message already submitted.
 - `/stop` preserves confirmed clarifications. If history is unavailable, the connector retries once while idle. It never resubmits withdrawn input.
 - A rejected cancellation triggers a warning. Check the original task in Orpheus before repeating it.

@@ -118,11 +118,15 @@ func (x *change) enqueue(kind, body string, reply, command, author int64) error 
 	}
 	var previous *int64
 	for _, part := range bitrix24.Parts(body) {
+		var templateID *uuid.UUID
+		if !bitrix24.UsesCommandAnswer(x.s.Dialog, command) {
+			templateID = new(uuid.New())
+		}
 		var seq int64
 		err := x.tx.QueryRow(x.ctx, `
-   INSERT INTO b24_outbox(source,dialog,generation,kind,body,reply_id,command_id,requester,previous_seq,turn_no)
-   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING seq`,
-			x.c.source, x.s.key(), x.s.Generation, kind, part, reply, command, author, previous, x.s.Turn).Scan(&seq)
+   INSERT INTO b24_outbox(source,dialog,generation,kind,body,reply_id,command_id,requester,previous_seq,turn_no,template_id)
+   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING seq`,
+			x.c.source, x.s.key(), x.s.Generation, kind, part, reply, command, author, previous, x.s.Turn, templateID).Scan(&seq)
 		if err != nil {
 			return err
 		}
@@ -244,13 +248,15 @@ func (c *Connector) recover(ctx context.Context) error {
 	if gap {
 		slog.Warn("Bitrix24 queue may have expired after 24 hours")
 	}
-	// Never retry a publication that might have reached Bitrix before a crash.
-	tag, err := c.DB.Exec(ctx, "UPDATE b24_outbox SET status='unknown' WHERE source=$1 AND status='sending'", c.source)
+	// Dispatch rechecks permissions, generation and earlier parts before retrying.
+	tag, err := c.DB.Exec(ctx, `UPDATE b24_outbox SET status=CASE
+		WHEN template_id IS NOT NULL AND attempts < $2 THEN 'queued' ELSE 'unknown' END
+		WHERE source=$1 AND status='sending'`, c.source, maxSendAttempts)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() > 0 {
-		slog.Warn("unconfirmed publications", "count", tag.RowsAffected())
+		slog.Warn("interrupted publications", "count", tag.RowsAffected())
 	}
 	rows, err := c.DB.Query(ctx, "SELECT id FROM b24_dialogs WHERE source=$1", c.source)
 	if err != nil {
@@ -282,20 +288,9 @@ func (c *Connector) recover(ctx context.Context) error {
 			revoked := func(m bitrix24.Input) bool { return c.Routes.Resolve(m.Dialog, m.Author) != w }
 			s.Queue = slices.DeleteFunc(s.Queue, func(r request) bool { return revoked(r.Input) })
 			s.Follow = slices.DeleteFunc(s.Follow, func(f follow) bool { return revoked(f.Request.Input) })
-			if p := s.Pending; p != nil && (revoked(p.Request.Input) || p.Version != w.Version) {
-				s.Pending = nil
-				// Once dispatch starts the original POST may already have succeeded.
-				if !p.Unsent && p.Op.RunID == uuid.Nil {
-					cancel := p.Op
-					cancel.Body = nil
-					s.Cancel = &cancel
-				}
-				if !revoked(p.Request.Input) {
-					if p.Unsent {
-						s.Queue = slices.Insert(s.Queue, 0, p.Request)
-					} else if err := x.emit("notice", c.messages.Text("settings"), 0); err != nil {
-						return err
-					}
+			if p := s.Pending; p != nil {
+				if err := x.recoverPending(p, w.Version, revoked(p.Request.Input)); err != nil {
+					return err
 				}
 			}
 			if s.hasWork() || len(s.Follow) > 0 {
@@ -304,6 +299,33 @@ func (c *Connector) recover(ctx context.Context) error {
 			return nil
 		}); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func (x *change) recoverPending(p *submission, version string, revoked bool) error {
+	if !revoked && p.Version == version {
+		return nil
+	}
+	s := &x.s
+	s.Pending = nil
+	switch {
+	case p.Unsent:
+		if !revoked {
+			s.Queue = slices.Insert(s.Queue, 0, p.Request)
+		}
+	case p.Op.RunID != uuid.Nil:
+		if !revoked {
+			s.withdrawClarification(p)
+		}
+	default:
+		// An unconfirmed run creation may already have succeeded.
+		cancel := p.Op
+		cancel.Body = nil
+		s.Cancel = &cancel
+		if !revoked {
+			return x.emit("notice", x.c.messages.Text("settings"), 0)
 		}
 	}
 	return nil

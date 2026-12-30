@@ -245,11 +245,16 @@ func (p Page) Validate(offset int64) error {
 type Outgoing struct {
 	DialogID, Text     string
 	ReplyID, CommandID int64
+	TemplateID         string
+}
+
+func UsesCommandAnswer(dialog string, commandID int64) bool {
+	// Command.answer can silently drop group replies after ten minutes.
+	return commandID > 0 && !strings.HasPrefix(dialog, "chat")
 }
 
 func sendMethod(m Outgoing) string {
-	// Command.answer can silently drop group replies after ten minutes.
-	if m.CommandID > 0 && !strings.HasPrefix(m.DialogID, "chat") {
+	if UsesCommandAnswer(m.DialogID, m.CommandID) {
 		return "Command.answer"
 	}
 	return "Chat.Message.send"
@@ -273,6 +278,9 @@ func (c *Client) SendReserved(ctx context.Context, m Outgoing) (int64, error) {
 			return 0, ErrUnconfirmed
 		}
 		return 0, nil
+	}
+	if m.TemplateID != "" {
+		fields["templateId"] = m.TemplateID
 	}
 	if m.ReplyID > 0 {
 		fields["replyId"] = m.ReplyID

@@ -261,7 +261,125 @@ func TestRestartAndDelivery(t *testing.T) {
 	}
 }
 
-func TestUnknownSendAndReset(t *testing.T) {
+func TestRecoverInterruptedAnswer(t *testing.T) {
+	for _, stage := range []string{"before-request", "after-acceptance", "lost-response"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := t.Context()
+			c, b := fixture(t, nil)
+			must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 2, Events: []bitrix24.Event{event(1, 1, "question")}}))
+			must(t, c.update(ctx, first, func(x *change) error {
+				return x.emit("answer", strings.Repeat("x", 20000)+"tail", 1)
+			}))
+			var id string
+			must(t, c.DB.QueryRow(ctx, "SELECT template_id::text FROM b24_outbox WHERE previous_seq IS NULL").Scan(&id))
+			parsed, err := uuid.Parse(id)
+			if err != nil || parsed.Version() != 4 || parsed.String() != id {
+				t.Fatal("expected a stored lowercase UUIDv4", id)
+			}
+			if stage == "before-request" {
+				_, err := c.DB.Exec(ctx, "UPDATE b24_outbox SET status='sending',attempts=1 WHERE previous_seq IS NULL")
+				must(t, err)
+			} else {
+				b.sendErr = bitrix24.ErrUnconfirmed
+				ok, err := c.dispatch(ctx)
+				must(t, err)
+				if !ok || (<-b.sent).TemplateID != id {
+					t.Fatal("wrong templateId on first send")
+				}
+				b.sendErr = nil
+				if stage == "after-acceptance" {
+					// The process exited before saving the outcome of the HTTP call.
+					_, err = c.DB.Exec(ctx, "UPDATE b24_outbox SET status='sending' WHERE previous_seq IS NULL")
+					must(t, err)
+				}
+			}
+			must(t, c.recover(ctx))
+			_, err = c.DB.Exec(ctx, "UPDATE b24_outbox SET due=now()")
+			must(t, err)
+			for i, text := range []string{strings.Repeat("x", 20000), "tail"} {
+				sent, err := c.dispatch(ctx)
+				must(t, err)
+				if !sent {
+					t.Fatal("missing part", i)
+				}
+				m := <-b.sent
+				if m.Text != text || m.TemplateID == "" || (m.TemplateID == id) != (i == 0) {
+					t.Fatal("lost message or out-of-order continuation after restart")
+				}
+			}
+			must(t, c.recover(ctx))
+			if sent, err := c.dispatch(ctx); err != nil || sent {
+				t.Fatal("replayed a confirmed answer", err)
+			}
+			must(t, c.update(ctx, first, func(x *change) error {
+				if len(x.s.History) != 2 || x.s.History[0].ID != 123 || x.s.History[1].Text != "tail" {
+					t.Fatal("lost the original receipt or recorded duplicate history")
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func TestInterruptedGroupCommandChecksAccessAndGeneration(t *testing.T) {
+	for _, change := range []string{"replay", "revoked", "reset"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			c, b := fixture(t, nil)
+			must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 2, Events: []bitrix24.Event{command(1, "help")}}))
+			var id string
+			must(t, c.DB.QueryRow(ctx, "UPDATE b24_outbox SET status='sending',attempts=1 RETURNING template_id::text").Scan(&id))
+			switch change {
+			case "revoked":
+				c.Routes = loadRoutes(t, "allowed_user_ids: [1,2]", "allowed_user_ids: [2]")
+			case "reset":
+				must(t, c.ingest(ctx, 2, bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{command(2, "new")}}))
+			}
+			must(t, c.recover(ctx))
+			sent, err := c.dispatch(ctx)
+			must(t, err)
+			if change == "replay" {
+				if !sent || (<-b.sent).TemplateID != id {
+					t.Fatal("missing group command retry")
+				}
+			} else if sent || len(b.sent) != 0 {
+				t.Fatal("sent a stale or unauthorized command reply")
+			}
+		})
+	}
+}
+
+func TestInterruptedPrivateCommand(t *testing.T) {
+	c, b := fixture(t, nil)
+	ctx := t.Context()
+	m := direct(1, 1)
+	m.Type = bitrix24.Command
+	m.Data = json.RawMessage(strings.Replace(string(m.Data), "{", `{"command":{"id":33,"command":"/help"},`, 1))
+	must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 2, Events: []bitrix24.Event{m}}))
+	b.sendErr = bitrix24.ErrUnconfirmed
+	sent, err := c.dispatch(ctx)
+	must(t, err)
+	if !sent || (<-b.sent).TemplateID != "" {
+		t.Fatal("private command must not use a message templateId")
+	}
+	var status string
+	must(t, c.DB.QueryRow(ctx, "SELECT status FROM b24_outbox").Scan(&status))
+	if status != "unknown" {
+		t.Fatal(status)
+	}
+	_, err = c.DB.Exec(ctx, "UPDATE b24_outbox SET status='sending'")
+	must(t, err)
+	must(t, c.recover(ctx))
+	if sent, err = c.dispatch(ctx); err != nil || sent {
+		t.Fatal("private command replay", err)
+	}
+	must(t, c.DB.QueryRow(ctx, "SELECT status FROM b24_outbox").Scan(&status))
+	if status != "unknown" {
+		t.Fatal(status)
+	}
+}
+
+func TestResetDropsUnconfirmedRetry(t *testing.T) {
 	c, b := fixture(t, nil)
 	ctx := t.Context()
 	must(t, c.ingest(ctx, 0, bitrix24.Page{Events: []bitrix24.Event{event(1, 1, "one"), event(2, 2, "two")}, NextOffset: 3}))
@@ -270,14 +388,9 @@ func TestUnknownSendAndReset(t *testing.T) {
 	_, err := c.dispatch(ctx)
 	must(t, err)
 	must(t, c.recover(ctx))
-	sent, err := c.dispatch(ctx)
-	must(t, err)
-	if sent {
-		t.Fatal("unknown delivery replay")
-	}
 	var status string
 	must(t, c.DB.QueryRow(ctx, "SELECT status FROM b24_outbox").Scan(&status))
-	if status != "unknown" {
+	if status != "queued" {
 		t.Fatal(status)
 	}
 	must(t, c.update(ctx, first, func(x *change) error { return x.emit("answer", "stale", 1) }))
@@ -295,7 +408,7 @@ func TestUnknownSendAndReset(t *testing.T) {
 	}
 	b.sendErr = nil
 	<-b.sent
-	sent, err = c.dispatch(ctx)
+	sent, err := c.dispatch(ctx)
 	must(t, err)
 	if !sent || (<-b.sent).CommandID != 33 {
 		t.Fatal("wrong reset reply")
@@ -625,7 +738,7 @@ func TestMultipartStopsAtMissingReceipt(t *testing.T) {
 	}{
 		{"rejected", &bitrix24.Error{Status: 400, Code: "BAD_REQUEST"}, false},
 		{"unconfirmed", bitrix24.ErrUnconfirmed, true},
-		{"crash", nil, false},
+		{"last-attempt-interrupted", nil, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			c, b := fixture(t, nil)
@@ -645,13 +758,23 @@ func TestMultipartStopsAtMissingReceipt(t *testing.T) {
 				}
 			}
 			if test.err == nil {
-				_, err := c.DB.Exec(ctx, "UPDATE b24_outbox SET status='sending' WHERE seq=(SELECT min(seq) FROM b24_outbox)")
+				_, err := c.DB.Exec(ctx, "UPDATE b24_outbox SET status='sending',attempts=3 WHERE seq=(SELECT min(seq) FROM b24_outbox)")
 				must(t, err)
 			} else {
 				b.sendErr = test.err
-				_, err := c.dispatch(ctx)
-				must(t, err)
-				<-b.sent
+				attempts := 1
+				if errors.Is(test.err, bitrix24.ErrUnconfirmed) {
+					attempts = 3
+				}
+				for range attempts {
+					_, err := c.DB.Exec(ctx, "UPDATE b24_outbox SET due=now() WHERE status='queued'")
+					must(t, err)
+					ok, err := c.dispatch(ctx)
+					must(t, err)
+					if !ok || (<-b.sent).Text == "independent" {
+						t.Fatal("unexpected send during retry")
+					}
+				}
 				b.sendErr = nil
 			}
 			must(t, c.recover(ctx))
@@ -752,12 +875,15 @@ func TestMissingGroupQuoteRetriesOnceWithoutQuote(t *testing.T) {
 	b.sendErr = nil
 	must(t, c.recover(ctx))
 	original.ReplyID = 0
-	for _, want := range []bitrix24.Outgoing{original, {DialogID: "chat7", Text: "tail"}} {
+	for range 2 {
 		sent, e := c.dispatch(ctx)
 		must(t, e)
-		if !sent || (<-b.sent) != want {
-			t.Fatal("wrong fallback or missing part")
+		if !sent {
+			t.Fatal("missing send")
 		}
+	}
+	if retry, tail := <-b.sent, <-b.sent; retry != original || tail.DialogID != "chat7" || tail.Text != "tail" || tail.ReplyID != 0 {
+		t.Fatal("wrong fallback or missing part")
 	}
 	expectSample(t, samples(t, c), "delivery_retries_total", "1")
 	expectSample(t, samples(t, c), "delivery_attempts_total", "3")

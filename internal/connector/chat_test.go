@@ -822,6 +822,85 @@ func TestMissingSessionDuringClarification(t *testing.T) {
 	}
 }
 
+func TestReloadInFlightClarification(t *testing.T) {
+	for _, tc := range []string{"stream", "history", "rejected", "revoked"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := t.Context()
+			sid, rid, mid := uuid.New(), uuid.New(), uuid.New()
+			var posts atomic.Int32
+			var key string
+			c, _ := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/messages"):
+					if posts.Add(1) != 1 {
+						t.Error("reposted the clarification")
+					}
+					// Orpheus accepted the clarification but the response was lost.
+					w.WriteHeader(http.StatusAccepted)
+				case tc == "history" && strings.HasSuffix(r.URL.Path, "/history"):
+					_, _ = fmt.Fprintf(w, `{"items":[{"type":"message","message":{"id":%q,"session_id":%q,"run_id":%q,"role":"user","delivery_status":"delivered","external_key":%q}}],"next_cursor":null}`, mid.String(), sid.String(), rid.String(), r.URL.Query().Get("message_external_key"))
+				default:
+					t.Error("unexpected request", r.URL.Path)
+					w.WriteHeader(http.StatusForbidden)
+				}
+			})
+			sub := runningTask(t, c, sid, rid, event(2, 2, "clarification"), event(3, 1, "next"))
+			for range 2 {
+				must(t, c.step(ctx, first))
+			}
+			must(t, c.update(ctx, first, func(x *change) error {
+				if x.s.Pending == nil || x.s.Pending.Unsent {
+					t.Fatal("expected an unconfirmed POST")
+				}
+				key = x.s.Pending.Op.Key.String()
+				return nil
+			}))
+			c.Routes = loadRoutes(t, `revision: "1"`, `revision: "2"`)
+			if tc == "revoked" {
+				c.Routes = loadRoutes(t, "allowed_user_ids: [1,2]", "allowed_user_ids: [1]", `revision: "1"`, `revision: "2"`)
+			}
+			must(t, c.recover(ctx))
+			if tc != "history" {
+				m := api.Message{ID: mid, SessionID: sid, RunID: rid, Role: api.User, ExternalKey: &key, DeliveryStatus: new(api.MessageDeliveryStatusDelivered)}
+				if tc == "rejected" {
+					m.DeliveryStatus = new(api.MessageDeliveryStatusRejected)
+					m.Error = &api.Error{Code: "run_finished_before_delivery"}
+				}
+				must(t, c.applyEvent(ctx, sub, orpheus.Update{Sequence: 1, Value: api.MessageEvent{Data: m}}))
+			}
+			must(t, c.update(ctx, first, func(x *change) error {
+				return x.complete(api.Run{ID: rid, SessionID: sid, Status: api.RunStatusCompleted, FinalMessage: &api.Message{Text: "done"}})
+			}))
+			sent, err := c.dispatch(ctx)
+			must(t, err)
+			if !sent {
+				t.Fatal("missing answer")
+			}
+			must(t, c.recover(ctx))
+			if tc != "revoked" {
+				must(t, c.step(ctx, first))
+			}
+			must(t, c.step(ctx, first))
+			must(t, c.update(ctx, first, func(x *change) error {
+				p := x.s.Pending
+				if posts.Load() != 1 || len(x.s.Follow) != 0 || p == nil || p.Request.Input.ID != 3 || p.Op.SessionID != uuid.Nil {
+					t.Fatal("expected only the new request in a replacement session")
+				}
+				var req api.CreateSession
+				must(t, json.Unmarshal(p.Op.Body, &req))
+				if tc == "stream" || tc == "history" {
+					if len(req.Messages) != 4 || !strings.Contains(req.Messages[1].Text, "clarification") {
+						t.Fatal("missing delivered clarification in restored history")
+					}
+				} else if len(req.Messages) != 3 || strings.Contains(string(p.Op.Body), "clarification") {
+					t.Fatal("wrong clarification history", req.Messages)
+				}
+				return nil
+			}))
+		})
+	}
+}
+
 func TestDeliveryBeforeClarificationResponse(t *testing.T) {
 	for _, tc := range []string{"accepted", "stop-before-delivery", "stop-after-delivery"} {
 		t.Run(tc, func(t *testing.T) {

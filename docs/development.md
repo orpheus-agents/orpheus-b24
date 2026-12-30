@@ -7,7 +7,8 @@ From the repository root run both CI checks. The first run downloads tools and i
   detector against disposable PostgreSQL and runs the Python hook tests.
 - `make smoke` builds the image and runs it on an isolated Docker network
   with PostgreSQL and simulated APIs. It checks migration, token rejection,
-  recovery after a temporary outage, polling, one reply, readiness and shutdown.
+  recovery after a temporary outage, polling, one reply despite a lost
+  receipt, readiness and shutdown.
 
 Use `make fix gofix` to apply formatting and Go updates. Inspect the diff.
 Follow the [review process](../AGENTS.md#development-workflow) for each pull request.

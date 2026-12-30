@@ -17,6 +17,10 @@ cp workflows/assistant.md workflows.local/
 
 In Bitrix24, open **Developers → Other → Incoming webhook**. Grant only
 `imbot`, save the webhook and [check API access](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/revision-get.html).
+For [delivery recovery](STORAGE.md#delivery-recovery), the portal must honor
+[`fields.templateId`](https://apidocs.bitrix24.com/api-reference/chat-bots/chat-bots-v2/imbot.v2/messages/chat-message-send.html).
+Before using an older portal, send the same test message twice with one
+lowercase UUIDv4. Both calls must return the same message ID.
 Fill in `.env`. Keep secrets out of Git and logs.
 
 | Variable | Value |
