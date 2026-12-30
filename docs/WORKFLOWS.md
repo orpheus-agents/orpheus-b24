@@ -17,7 +17,11 @@ allowed_chat_ids: [7]
 - Groups require a listed chat and an explicit user list. **An empty user list lets every human in a listed group start, stop and reset tasks.** A missing or null list is invalid.
 - In groups, mention the bot. You can also reply to the bot in the same chat. The first part of the answer quotes the question. An author's edit or deletion applies if the connector receives it before the first dispatch to Orpheus.
 
-Each chat belongs to one workflow. All workflows in a process use the same bot.
+Each bot routes a chat to one workflow. Give every workflow a unique ID.
+For a second bot set a different `bot_id` and `token_env`. Use a separate
+`webhook_env` for another portal. Pass those variables to the container.
+Keep credentials and bot-specific file services separate. The same chat ID
+on another bot has its own queue, session and history.
 
 ## Agent settings
 
@@ -69,7 +73,9 @@ or service credentials. See [run limits and draining](PROCESS.md).
 
 ## Sessions and history
 
-Run `docker compose restart connector` after editing a workflow.
+After changing workflow files use `docker compose kill -s HUP connector`.
+An invalid replacement leaves the current settings active. Recreate the
+container to change environment variables.
 
 | When | Next request |
 |---|---|

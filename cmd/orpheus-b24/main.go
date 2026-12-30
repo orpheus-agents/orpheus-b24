@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -21,9 +22,11 @@ import (
 	"github.com/orpheus-agents/orpheus-b24/internal/orpheus"
 	"github.com/orpheus-agents/orpheus-b24/internal/sandbox"
 	"github.com/orpheus-agents/orpheus-b24/migrations"
+	"golang.org/x/sync/errgroup"
 )
 
 func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := run(ctx, os.Args[1:])
 	interrupted := ctx.Err() != nil
@@ -88,7 +91,7 @@ func run(ctx context.Context, args []string) error {
 	if dir == "" {
 		dir = "workflows"
 	}
-	routes, err := config.Load(dir)
+	groups, err := config.LoadAll(dir)
 	if err != nil {
 		return err
 	}
@@ -107,12 +110,6 @@ func run(ctx context.Context, args []string) error {
 		}
 		return orpheus.ValidateAPIKey(apiKey)
 	}
-	b := routes.Bot
-	bot, err := bitrix24.New(os.Getenv(b.WebhookEnv), os.Getenv(b.TokenEnv), b.ID)
-	if err != nil {
-		return err
-	}
-	bot.BotType = b.Type
 	core, err := orpheus.New(os.Getenv("ORPHEUS_BASE_URL"), apiKey)
 	if err != nil {
 		return err
@@ -121,25 +118,58 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	build := func(groups []*config.Routes, db *pgxpool.Pool) ([]*connector.Connector, error) {
+		if db != nil && len(groups) >= int(db.Config().MaxConns) {
+			return nil, errors.New("need one database connection per bot plus at least one for work")
+		}
+		var bots []*connector.Connector
+		seen := map[string]bool{}
+		for _, routes := range groups {
+			b := routes.Bot
+			bot, err := bitrix24.New(os.Getenv(b.WebhookEnv), os.Getenv(b.TokenEnv), b.ID)
+			if err != nil {
+				return nil, err
+			}
+			bot.BotType = b.Type
+			source := bot.Source()
+			if seen[source] {
+				return nil, errors.New("conflicting bot settings for the same portal and bot ID")
+			}
+			seen[source] = true
+			instance := connector.New(db, core, bot, routes, messages)
+			instance.RetentionDays = days
+			instance.Box = box
+			bots = append(bots, instance)
+		}
+		return bots, nil
+	}
 	if action == "validate" {
-		if _, err := core.CheckWorkflows(ctx, routes); err != nil {
+		bots, err := build(groups, nil)
+		if err != nil {
 			return err
 		}
-		return bot.Validate(ctx)
+		return validate(ctx, bots)
 	}
 	db, err := open(ctx)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	instance := connector.New(db, core, bot, routes, messages)
-	instance.RetentionDays = days
-	instance.Box = box
+	instances, err := build(groups, db)
+	if err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
-	srv := http.Server{Handler: instance.SystemHandler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second}
+	var handler atomic.Value
+	publish := func(bots []*connector.Connector) { handler.Store(connector.SystemHandler(bots)) }
+	publish(instances)
+	srv := http.Server{
+		Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.Load().(http.Handler).ServeHTTP(w, r) }),
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second,
+	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -148,14 +178,23 @@ func run(ctx context.Context, args []string) error {
 		}
 	}()
 	defer func() { _ = srv.Close() }()
-	err = instance.Run(child)
+	reload := make(chan os.Signal, 1)
+	signal.Notify(reload, syscall.SIGHUP)
+	defer signal.Stop(reload)
+	err = serve(child, instances, reload, func() ([]*connector.Connector, error) {
+		next, err := config.LoadAll(dir)
+		if err != nil {
+			return nil, err
+		}
+		return build(next, db)
+	}, publish)
 	if be, ok := errors.AsType[*bitrix24.Error](err); ok {
 		return be
 	}
-	if err != nil {
-		return fmt.Errorf("check database, bot ownership and connectivity (%T)", err)
+	if err == nil {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("check database, bot ownership and connectivity (%T)", err)
 }
 
 func open(ctx context.Context) (*pgxpool.Pool, error) {
@@ -183,4 +222,53 @@ func retentionDays(raw string) (int, error) {
 		return 0, errors.New("B24_RETENTION_DAYS must be between 0 and 36500")
 	}
 	return days, nil
+}
+
+func validate(ctx context.Context, bots []*connector.Connector) error {
+	for _, bot := range bots {
+		if _, err := bot.Core.CheckWorkflows(ctx, bot.Routes); err != nil {
+			return err
+		}
+		if err := bot.Bot.Validate(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Validate every replacement first. Stop and join all pollers before acquiring
+// the same bot locks with the new routes. Never overlap two Event.get loops.
+func serve(ctx context.Context, bots []*connector.Connector, reload <-chan os.Signal, load func() ([]*connector.Connector, error), publish func([]*connector.Connector)) error {
+	for {
+		parent, stop := context.WithCancel(ctx)
+		group, running := errgroup.WithContext(parent)
+		for _, bot := range bots {
+			group.Go(func() error { return bot.Run(running) })
+		}
+		var next []*connector.Connector
+		for next == nil && running.Err() == nil {
+			select {
+			case <-running.Done():
+			case <-reload:
+				candidate, err := load()
+				if err == nil {
+					validation, cancel := context.WithTimeout(running, time.Minute)
+					err = validate(validation, candidate)
+					cancel()
+				}
+				if err != nil {
+					slog.Warn("workflow reload rejected", "reason", err)
+					continue
+				}
+				next = candidate
+			}
+		}
+		stop()
+		if err := group.Wait(); next == nil || !errors.Is(err, context.Canceled) {
+			return err
+		}
+		bots = next
+		publish(bots)
+		slog.Info("reloaded workflows", "bots", len(bots))
+	}
 }

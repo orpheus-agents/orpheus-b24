@@ -24,7 +24,7 @@ pass has a 30-second deadline. Each catalog response is limited to 1 MiB.
 mode. `serve` retries temporary catalog and bot failures every five seconds,
 respecting longer portal cooldowns. Invalid settings stop startup.
 One process holds a PostgreSQL session lock per bot.
-Use a direct connection or session pooling and allow at least two connections.
+Use a direct connection or session pooling and allow one connection per bot plus at least one for normal work.
 
 ## Health and metrics
 
@@ -33,8 +33,14 @@ Keep the system listener private. `LISTEN_ADDR` defaults to `127.0.0.1:8080`.
 startup and shutdown and 200 after recovery. A process may be ready even
 if the latest poll failed.
 
+Readiness requires every configured bot. SIGHUP validates the whole
+replacement set before stopping old pollers, then resumes from PostgreSQL.
+Wait for delivery and cancellation before removing a bot. A removed bot's
+records stay in the database. A fatal bot error stops the shared process.
+
 `GET /metrics` exports the following Prometheus series with prefix `orpheus_b24_`.
-Timestamps are Unix seconds and start at zero. Counters reset on restart.
+Timestamps are Unix seconds and start at zero. Counters reset on restart or successful reload. Multiple bots add a numeric
+`slot` label in first workflow filename order.
 No scrape queries the database or the portal.
 
 | Metric suffix | Meaning |
@@ -59,3 +65,10 @@ Each workflow reserves up to `max_concurrent_runs` slots (default 10).
 A pending submission, active run or cancellation occupies one slot per dialog.
 Clarifications use the same slot. Set `draining: true` to pause submissions
 and retries while collecting results. Queued work survives a restart.
+
+
+Goldmark parses Markdown. The connector renders headings, emphasis,
+strikethrough and code as [Bitrix24 BB codes](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/messages/message-formatting.html).
+Long answers and unsupported constructs keep their source text.
+The connector neutralizes actionable tags. A best-effort activity indicator runs during
+processing. Rate limits can suppress it. The process writes JSON logs.

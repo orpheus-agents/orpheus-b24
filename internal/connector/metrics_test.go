@@ -160,3 +160,26 @@ func TestPrivateEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestMultiBotEndpoints(t *testing.T) {
+	a, b := &Connector{metrics: newMetrics()}, &Connector{metrics: newMetrics()}
+	handler := SystemHandler([]*Connector{a, b})
+	a.ready.Store(true)
+	a.metrics.sends.Inc()
+	for _, tc := range []struct {
+		path string
+		want int
+	}{{"/readyz", 503}, {"/metrics", 200}, {"/readyz", 200}} {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if recorder.Code != tc.want {
+			t.Fatal(recorder.Code)
+		}
+		if tc.path == "/metrics" {
+			if !strings.Contains(recorder.Body.String(), `delivery_attempts_total{slot="1"} 1`) || !strings.Contains(recorder.Body.String(), `delivery_attempts_total{slot="2"} 0`) {
+				t.Fatal("merged counters")
+			}
+			b.ready.Store(true)
+		}
+	}
+}

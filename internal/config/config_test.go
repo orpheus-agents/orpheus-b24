@@ -200,3 +200,43 @@ func TestConversationSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestMultipleBots(t *testing.T) {
+	raw, err := os.ReadFile("../../workflows/assistant.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	one := strings.Replace(string(raw), "allowed_user_ids: []", "allowed_user_ids: [1]", 1)
+	two := strings.NewReplacer("id: assistant", "id: support", "bot_id: 456", "bot_id: 789", "token_env: B24_BOT_TOKEN", "token_env: OTHER_TOKEN").Replace(one)
+	for name, text := range map[string]string{"a.md": one, "b.md": two} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bots, err := LoadAll(dir)
+	if err != nil || len(bots) != 2 || bots[0].Resolve("1", 1).ID != "assistant" || bots[1].Resolve("1", 1).ID != "support" {
+		t.Fatal("mixed routes", err)
+	}
+}
+
+func TestBotsCannotShareFileCredentials(t *testing.T) {
+	raw, err := os.ReadFile("../../workflows/assistant.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	one := strings.Replace(string(raw), "services: []", "files: {service: private_file_service}", 1)
+	two := strings.NewReplacer("id: assistant", "id: support", "bot_id: 456", "bot_id: 789", "token_env: B24_BOT_TOKEN", "token_env: OTHER_TOKEN").Replace(string(raw))
+	if err := os.WriteFile(filepath.Join(dir, "one.md"), []byte(one), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"files: {service: private_file_service}", "env_from: [B24_BOT_TOKEN]", "services: [private_file_service]"} {
+		if err := os.WriteFile(filepath.Join(dir, "two.md"), []byte(strings.Replace(two, "services: []", value, 1)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadAll(dir); err == nil {
+			t.Fatal(value)
+		}
+	}
+}

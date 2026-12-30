@@ -1,4 +1,4 @@
-// Package config loads the routing rules shared by a single portal and bot.
+// Package config loads bot-specific workflow routes.
 package config
 
 import (
@@ -170,12 +170,26 @@ func parse(b []byte) (*Workflow, error) {
 }
 
 func Load(dir string) (*Routes, error) {
+	groups, err := LoadAll(dir)
+	if err != nil {
+		return nil, err
+	}
+	if len(groups) != 1 {
+		return nil, errors.New("expected one bot")
+	}
+	return groups[0], nil
+}
+
+func LoadAll(dir string) ([]*Routes, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	r := &Routes{ByID: map[string]*Workflow{}, byAddress: map[string]*Workflow{}}
-	fileServices := make(map[string]bool)
+	var groups []*Routes
+	byBot := map[Bot]*Routes{}
+	all := map[string]*Workflow{}
+	fileServices := make(map[string]Bot)
+	botVars := make(map[string]bool)
 	for _, f := range entries {
 		name := f.Name()
 		if !f.Type().IsRegular() || !strings.HasSuffix(name, ".md") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "#") {
@@ -189,13 +203,24 @@ func Load(dir string) (*Routes, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
-		if r.ByID[w.ID] != nil || (r.Bot.ID != 0 && w.Bot != r.Bot) {
-			return nil, fmt.Errorf("%s: duplicate workflow or different bot", name)
+		if all[w.ID] != nil {
+			return nil, fmt.Errorf("%s: duplicate workflow", name)
 		}
-		r.Bot = w.Bot
+		all[w.ID] = w
+		botVars[w.Bot.TokenEnv] = true
+		botVars[w.Bot.WebhookEnv] = true
+		r := byBot[w.Bot]
+		if r == nil {
+			r = &Routes{Bot: w.Bot, ByID: map[string]*Workflow{}, byAddress: map[string]*Workflow{}}
+			groups = append(groups, r)
+			byBot[w.Bot] = r
+		}
 		r.ByID[w.ID] = w
 		if w.Files.Service != "" {
-			fileServices[w.Files.Service] = true
+			if prior, ok := fileServices[w.Files.Service]; ok && prior != w.Bot {
+				return nil, fmt.Errorf("%s: file service belongs to a different bot", name)
+			}
+			fileServices[w.Files.Service] = w.Bot
 		}
 		var addresses []string
 		for _, chat := range w.Chats {
@@ -222,18 +247,23 @@ func Load(dir string) (*Routes, error) {
 			r.byAddress[address] = w
 		}
 	}
-	if len(r.ByID) == 0 {
+	if len(groups) == 0 {
 		return nil, errors.New("no workflows")
 	}
 	// Each service code resolves to the same credentials across workflows.
-	for _, w := range r.ByID {
+	for _, w := range all {
+		for _, name := range w.EnvFrom {
+			if botVars[name] {
+				return nil, fmt.Errorf("workflow %q cannot request bot credentials via env_from", w.ID)
+			}
+		}
 		for _, service := range w.Services {
-			if fileServices[service] {
+			if _, found := fileServices[service]; found {
 				return nil, fmt.Errorf("workflow %q cannot expose file service %q to the agent", w.ID, service)
 			}
 		}
 	}
-	return r, nil
+	return groups, nil
 }
 
 // Changing permissions alone must not alter a chat's session.

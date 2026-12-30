@@ -1,6 +1,6 @@
 # Connect a Bitrix24 Messenger bot
 
-Use one bot, database and connector per portal. The connector polls
+Start with one bot and a dedicated connector database. The connector polls
 `imbot.v2.Event.get` over HTTPS. No public listener is required.
 Start with a working [Orpheus 0.28.0+ deployment](PROCESS.md#orpheus).
 

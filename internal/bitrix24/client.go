@@ -48,6 +48,8 @@ func New(webhook, token string, id int64) (*Client, error) {
 	}, nil
 }
 
+func (c *Client) Source() string { return fmt.Sprintf("%s/%d", c.Portal, c.ID) }
+
 type Error struct {
 	Code   string
 	Status int

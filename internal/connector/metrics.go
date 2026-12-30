@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
@@ -10,9 +11,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// Each process owns one bot. Keep per-chat identifiers out of metrics.
+// Keep per-chat identifiers out of metrics.
 type metrics struct {
-	handler                                                   http.Handler
+	registry                                                  *prometheus.Registry
 	poll, sample, pending, oldest, active, cancelling, queued prometheus.Gauge
 	sends, retries, failures, discarded                       prometheus.Counter
 }
@@ -30,7 +31,7 @@ func newMetrics() *metrics {
 		return c
 	}
 	return &metrics{
-		handler:    promhttp.HandlerFor(r, promhttp.HandlerOpts{MaxRequestsInFlight: 4}),
+		registry:   r,
 		poll:       gauge("last_poll_timestamp_seconds", "Unix time of the last successfully committed Bitrix24 poll, including empty pages."),
 		sample:     gauge("queue_sample_timestamp_seconds", "Unix time of the last successful queue sample."),
 		oldest:     gauge("oldest_input_age_seconds", "Seconds since the oldest queued request was received at the latest sample, zero for an empty queue."),
@@ -67,14 +68,26 @@ func (c *Connector) sampleQueue(ctx context.Context) error {
 }
 
 // SystemHandler serves private process information without querying dependencies.
-func (c *Connector) SystemHandler() http.Handler {
+func (c *Connector) SystemHandler() http.Handler { return SystemHandler([]*Connector{c}) }
+
+func SystemHandler(bots []*Connector) http.Handler {
+	registry := prometheus.NewRegistry()
+	for i, c := range bots {
+		var collector prometheus.Collector = c.metrics.registry
+		if len(bots) > 1 {
+			collector = prometheus.WrapCollectorWith(prometheus.Labels{"slot": strconv.Itoa(i + 1)}, collector)
+		}
+		registry.MustRegister(collector)
+	}
 	mux := http.NewServeMux()
-	mux.Handle("GET /metrics", c.metrics.handler)
+	mux.Handle("GET /metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{MaxRequestsInFlight: 4}))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		if !c.ready.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+		for _, c := range bots {
+			if !c.ready.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 		}
 		w.WriteHeader(http.StatusOK)
 	})

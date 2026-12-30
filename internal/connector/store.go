@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"slices"
 	"sync"
@@ -48,10 +47,9 @@ type Connector struct {
 }
 
 func New(db *pgxpool.Pool, core *orpheus.Client, bot *bitrix24.Client, r *config.Routes, messages *localize.Catalog) *Connector {
-	source := fmt.Sprintf("%s/%d", bot.Portal, bot.ID)
 	return &Connector{
 		Download: bot.Download, metrics: newMetrics(), DB: db, Core: core, Bot: bot, BotID: bot.ID, Portal: bot.Portal,
-		Routes: r, source: source, messages: messages,
+		Routes: r, source: bot.Source(), messages: messages,
 		pageLimit: bitrix24.MaxPageSize, RetentionDays: DefaultRetentionDays,
 	}
 }

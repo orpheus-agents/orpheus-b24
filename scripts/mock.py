@@ -68,6 +68,12 @@ class Mock(BaseHTTPRequestHandler):
             return self.send({"session_id": session, "run_id": run, "message_id": message}, 202)
 
         assert self.path.startswith("/rest/1/test/imbot.v2.")
+        if data["botId"] == 457:
+            assert data["botToken"] == "second"
+            if self.path.endswith("Bot.get"):
+                return self.send({"result": {"bot": {"id": 457, "type": "bot", "eventMode": "fetch"}}})
+            assert self.path.endswith("Event.get") and data["offset"] == 0
+            return self.send({"result": {"events": [], "hasMore": False, "nextOffset": 0}})
         assert data["botId"] == 456
         if self.path.endswith("Bot.get"):
             if data.get("botToken") != "mock-bot":

@@ -37,7 +37,11 @@ docker cp "$prefix-api:/tmp/cert.pem" "$tmp/cert.pem"
 chmod 0644 "$tmp/cert.pem"
 dsn='postgres://postgres:mock@b24-db:5432/postgres?sslmode=disable'
 docker run --rm --network "$prefix" -e DATABASE_URL="$dsn" "$image" migrate up
-set -- --network "$prefix" -v "$tmp/assistant.md:/workflows/assistant.md:ro" \
+mkdir "$tmp/workflows"
+chmod 0755 "$tmp/workflows"
+cp "$tmp/assistant.md" "$tmp/workflows/assistant.md"
+chmod 0644 "$tmp/workflows/assistant.md"
+set -- --network "$prefix" -v "$tmp/workflows:/workflows:ro" \
   -v "$tmp/cert.pem:/cert.pem:ro" -e SSL_CERT_FILE=/cert.pem \
   -e LISTEN_ADDR=:8080 -e DATABASE_URL="$dsn" \
   -e B24_WEBHOOK_URL=https://fixture:8443/rest/1/test/ \
@@ -48,13 +52,32 @@ if docker run --rm "$@" -e B24_BOT_TOKEN=bad "$image" validate >"$tmp/rejected" 
   exit 1
 fi
 grep -q 'expected owned bot' "$tmp/rejected" || { cat "$tmp/rejected" >&2; exit 1; }
-set -- "$@" -e B24_BOT_TOKEN=mock-bot
+set -- "$@" -e B24_BOT_TOKEN=mock-bot -e SECOND_TOKEN=second
 docker run --rm "$@" "$image" validate
-docker run -d --name "$prefix-app" --network-alias connector "$@" "$image" serve >/dev/null
+docker run -d --read-only --name "$prefix-app" --network-alias connector "$@" "$image" serve >/dev/null
 for i in $(seq 1 22); do
   if docker exec "$prefix-api" python3 -c 'import json,urllib.request,sys;state=json.load(urllib.request.urlopen("http://127.0.0.1:8000/state"));sys.exit(state != dict(posts=1,answers=1,committed=True,replays=1))' &&
      [ "$(docker exec "$prefix-db" psql -U postgres -Atc "SELECT count(*) FROM b24_outbox WHERE status='sent' AND published_id=17 AND attempts=2")" = 1 ]; then
     docker exec "$prefix-app" /orpheus-b24 healthcheck
+    echo 'invalid' > "$tmp/workflows/second.md"
+    chmod 0644 "$tmp/workflows/second.md"
+    docker kill --signal=HUP "$prefix-app" >/dev/null
+    for attempt in $(seq 1 10); do
+      if docker logs "$prefix-app" 2>&1 | grep -q 'workflow reload rejected'; then break; fi
+      test "$attempt" -lt 10 || exit 1
+      sleep 1
+    done
+    docker exec "$prefix-app" /orpheus-b24 healthcheck
+    sed -e 's/id: assistant/id: second/' -e 's/bot_id: 456/bot_id: 457/' -e 's/B24_BOT_TOKEN/SECOND_TOKEN/' "$tmp/assistant.md" > "$tmp/workflows/second.md"
+    docker kill --signal=HUP "$prefix-app" >/dev/null
+    for attempt in $(seq 1 15); do
+      if [ "$(docker exec "$prefix-db" psql -U postgres -Atc "SELECT count(*) FROM b24_sources WHERE last_poll IS NOT NULL")" = 2 ]; then break; fi
+      test "$attempt" -lt 15 || { docker logs "$prefix-app"; exit 1; }
+      sleep 1
+    done
+    docker exec "$prefix-app" /orpheus-b24 healthcheck
+    test "$(docker exec "$prefix-db" psql -U postgres -Atc "SELECT count(*) FROM b24_outbox")" = 1
+    echo "OK: invalid reload rejected, two bots polling after valid reload"
     docker stop --time 10 "$prefix-app" >/dev/null
     test "$(docker inspect --format '{{.State.ExitCode}}' "$prefix-app")" = 0
     echo "OK: Bitrix24 -> PostgreSQL -> Orpheus -> Bitrix24, one answer"

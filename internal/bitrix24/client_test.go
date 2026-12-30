@@ -666,7 +666,7 @@ func TestDownloadUsesOnlyThePortal(t *testing.T) {
 		}
 		hits++
 		if r.URL.Path == "/redirect" {
-			http.Redirect(w, r, "/ok", 302)
+			http.Redirect(w, r, "/ok", http.StatusFound)
 			return
 		}
 		_, _ = io.WriteString(w, "data")
