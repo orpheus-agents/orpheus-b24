@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -65,6 +66,10 @@ func (e *Error) Fatal() bool {
 		return true
 	}
 	return e.Status == http.StatusUnauthorized
+}
+
+func (e *Error) queryTimedOut() bool {
+	return e.Status == http.StatusServiceUnavailable && e.Code == "BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION"
 }
 
 var safeCode = regexp.MustCompile("^[A-Za-z0-9_]{1,90}$")
@@ -157,13 +162,16 @@ func (c *Client) do(ctx context.Context, method string, args map[string]any, dst
 		if !safeCode.MatchString(e.Code) {
 			e.Code = "HTTP_ERROR"
 		}
-		if res.StatusCode == 429 || e.Code == "QUERY_LIMIT_EXCEEDED" || e.Code == "OPERATION_TIME_LIMIT" {
+		queryTimeout := method == "Event.get" && e.queryTimedOut()
+		switch {
+		case e.Code == "OPERATION_TIME_LIMIT":
+			e.Retry = 5 * time.Minute
+		case res.StatusCode == http.StatusTooManyRequests || e.Code == "QUERY_LIMIT_EXCEEDED":
 			e.Retry = 2 * time.Second
-			if e.Code == "OPERATION_TIME_LIMIT" {
-				e.Retry = 5 * time.Minute
-			}
+		}
+		if queryTimeout || e.Retry > 0 {
 			if h := res.Header.Get("Retry-After"); h != "" {
-				if sec, err := strconv.Atoi(h); err == nil && sec > 0 && sec <= 86400 {
+				if sec, err := strconv.ParseUint(h, 10, 32); err == nil && sec > 0 {
 					e.Retry = time.Duration(sec) * time.Second
 				} else if date, err := http.ParseTime(h); err == nil && time.Until(date) > 0 {
 					e.Retry = time.Until(date)
@@ -171,7 +179,7 @@ func (c *Client) do(ctx context.Context, method string, args map[string]any, dst
 			}
 			c.mu.Lock()
 			until := time.Now().Add(e.Retry)
-			if e.Code == "OPERATION_TIME_LIMIT" {
+			if queryTimeout || e.Code == "OPERATION_TIME_LIMIT" {
 				if until.After(c.blocked[method]) {
 					c.blocked[method] = until
 				}
@@ -224,9 +232,15 @@ func (c *Client) Fetch(ctx context.Context, offset int64) (Page, error) {
 	for limit := 100; ; limit /= 2 {
 		var p Page
 		err := c.call(ctx, "Event.get", map[string]any{"offset": offset, "limit": limit, "withUserEvents": false}, &p)
-		if !errors.Is(err, errPageTooLarge) || limit == 1 {
+		if err == nil || limit == 1 {
 			return p, err
 		}
+		apiErr, _ := errors.AsType[*Error](err)
+		if !errors.Is(err, errPageTooLarge) && (apiErr == nil || !apiErr.queryTimedOut()) {
+			return p, err
+		}
+		// call waits for the method cooldown without blocking outgoing messages.
+		slog.Warn("retrying smaller event page", "limit", limit/2, "reason", err)
 	}
 }
 

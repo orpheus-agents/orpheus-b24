@@ -79,6 +79,8 @@ class Mock(BaseHTTPRequestHandler):
             result = {"bot": {"id": 456, "type": "bot", "eventMode": "fetch"}}
         elif self.path.endswith("Event.get"):
             assert data["botToken"] == "mock-bot" and bot_checks >= 3
+            if data["offset"] == 0 and data["limit"] > 50:
+                return self.send({"error": "BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION"}, 503)
             event = {"eventId": 15, "type": "ONIMBOTV2MESSAGEADD",
                      "data": {"bot": {"id": 456}, "user": {"id": 12, "bot": False},
                               "chat": {"id": 33, "type": "private", "dialogId": "12"},

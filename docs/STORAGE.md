@@ -8,11 +8,27 @@ docker compose exec b24-db psql -U bitrix24 -d bitrix24 -c "SELECT seq,kind,stat
 | Symptom | What to check |
 |---|---|
 | Startup fails | Check migrations, bot ownership and duplicate instances. The PostgreSQL lock applies only to one database. |
-| No events | Check `orpheus_b24_last_poll_timestamp_seconds` on `/metrics`. Events may expire after 24 hours. |
+| No events | Check `orpheus_b24_last_poll_timestamp_seconds` on `/metrics` and [polling recovery](#polling-recovery). |
 | Missing reply | Check [delivery recovery](#delivery-recovery) and the outbox status before resending. |
 | Missing file | Check the [download manifest](WORKFLOWS.md#incoming-files). |
 
 Compose maps host `127.0.0.1:8083` to container `:8080`. The standalone `LISTEN_ADDR` defaults to `127.0.0.1:8080`. Keep `/healthz`, `/readyz` and `/metrics` private.
+
+## Polling recovery
+
+`Event.get` starts with 100 events. A response over 16 MiB or HTTP 503 with
+[`BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION`](https://apidocs.bitrix24.com/settings/performance/limits.html)
+halves the limit down to one event. The connector logs `retrying smaller event page`
+and retries the same offset, honoring the portal's `Retry-After` delay.
+Other errors do not shrink the page. If a single event still fails, the
+poll loop backs off and starts a new fetch at the last committed offset.
+
+PostgreSQL commits the events and `nextOffset` together. The next poll
+acknowledges them. Even an empty successful poll updates the timestamp.
+If it stops advancing, check the logs. After a restart, check
+`b24_sources.last_poll` for the previous success. Bitrix24 [expires events
+after 24 hours](https://apidocs.bitrix24.com/api-reference/chat-bots/chat-bots-v2/imbot.v2/events/event-get.html),
+so a longer outage can leave gaps even after polling resumes.
 
 ## Delivery recovery
 

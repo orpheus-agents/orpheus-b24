@@ -367,6 +367,99 @@ func TestSmallerFetchPreservesOffset(t *testing.T) {
 	}
 }
 
+func TestFetchReducesLimitAfterQueryTimeout(t *testing.T) {
+	var sizes []int
+	var retryAt time.Time
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p struct{ Offset, Limit int }
+		if json.NewDecoder(r.Body).Decode(&p) != nil || p.Offset != 41 {
+			t.Error("acknowledged an uncommitted page")
+		}
+		sizes = append(sizes, p.Limit)
+		if p.Limit > 50 {
+			retryAt = time.Now().Add(time.Second)
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprint(w, `{"error":"BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION"}`)
+			return
+		}
+		if time.Now().Before(retryAt) {
+			t.Error("ignored Retry-After")
+		}
+		_, _ = fmt.Fprint(w, `{"result":{"events":[{"eventId":41,"type":"ONIMBOTV2JOINCHAT","data":{}}],"nextOffset":42}}`)
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.http.Transport = srv.Client().Transport
+	c.gap = 0
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	page, err := c.Fetch(ctx, 41)
+	if err != nil || page.Validate(41) != nil || page.NextOffset != 42 || len(page.Events) != 1 || fmt.Sprint(sizes) != "[100 50]" {
+		t.Fatal(page, err, sizes)
+	}
+}
+
+func TestFetchStopsShrinkingAtOneOrUnrelatedError(t *testing.T) {
+	for _, tc := range []struct{ code, limits string }{
+		{"BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION", "[100 50 25 12 6 3 1]"},
+		{"TEMPORARY_FAILURE", "[100]"},
+		{"QUERY_LIMIT_EXCEEDED", "[100]"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			var sizes []int
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var p struct{ Offset, Limit int }
+				if json.NewDecoder(r.Body).Decode(&p) != nil || p.Offset != 41 || p.Limit < 1 {
+					t.Error("invalid retry request")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				sizes = append(sizes, p.Limit)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprintf(w, `{"error":%q}`, tc.code)
+			}))
+			defer srv.Close()
+			c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.http.Transport = srv.Client().Transport
+			c.gap = 0
+			_, err = c.Fetch(t.Context(), 41)
+			if e, ok := errors.AsType[*Error](err); !ok || e.Code != tc.code || fmt.Sprint(sizes) != tc.limits {
+				t.Fatal(err, sizes)
+			}
+		})
+	}
+}
+
+func TestQueryTimeoutCooldownOnlyBlocksPolling(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "90")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = fmt.Fprint(w, `{"error":"BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION"}`)
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.http.Transport = srv.Client().Transport
+	c.gap = 0
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := c.Fetch(ctx, 41); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("expected interruption during polling cooldown", err)
+	}
+	if time.Until(c.reserve("Event.get")) < time.Minute || !c.ReserveSend(Outgoing{}).IsZero() {
+		t.Fatal("expected only Event.get to wait for the remaining cooldown")
+	}
+}
+
 func TestRetryableBotCheck(t *testing.T) {
 	for _, err := range []error{ErrUnconfirmed, &Error{Status: 503}, &Error{Status: 408}, &Error{Status: 429, Retry: time.Second}} {
 		if !Retryable(err) {
