@@ -1,0 +1,447 @@
+package connector
+
+import (
+	"cmp"
+	"encoding/json"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/orpheus-agents/orpheus-b24/internal/bitrix24"
+	"github.com/orpheus-agents/orpheus-b24/internal/config"
+	"github.com/orpheus-agents/orpheus-b24/internal/localize"
+	"github.com/orpheus-agents/orpheus-b24/internal/orpheus"
+	"github.com/orpheus-agents/orpheus-b24/internal/sandbox"
+	api "github.com/orpheus-agents/orpheus/client"
+)
+
+type request struct {
+	Input       bitrix24.Input
+	Transferred bool
+}
+
+type record struct {
+	Role, Text string
+	ID, Author int64
+	Turn       int64
+}
+
+type answerPart struct {
+	ID    uuid.UUID
+	Index int
+	Text  string
+}
+
+// Orpheus can amend an answer and repeat its last part in final_message.
+func (s *state) addAnswer(m api.Message) {
+	if strings.TrimSpace(m.Text) == "" {
+		return
+	}
+	index := math.MaxInt
+	if m.Position != nil {
+		index = m.Position.ItemIndex
+	}
+	text := strings.ReplaceAll(m.Text, "\x00", "�")
+	for i := range s.Answers {
+		part := &s.Answers[i]
+		if part.ID == m.ID {
+			part.Text = text
+			if m.Position != nil {
+				part.Index = index
+			}
+			return
+		}
+	}
+	s.Answers = append(s.Answers, answerPart{ID: m.ID, Index: index, Text: text})
+}
+
+func (s *state) answerText(final *api.Message) string {
+	if final != nil {
+		s.addAnswer(*final)
+	}
+	slices.SortStableFunc(s.Answers, func(a, b answerPart) int { return cmp.Compare(a.Index, b.Index) })
+	parts := make([]string, len(s.Answers))
+	for i, part := range s.Answers {
+		parts[i] = part.Text
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+type submission struct {
+	Op               orpheus.Operation
+	Request          request
+	Version, Profile string
+	MaxTokens        int64
+	Attempts         int
+	Unsent           bool // Only true until the first dispatch transaction commits.
+}
+
+type follow struct {
+	MessageID      uuid.UUID
+	Request        request
+	Op             orpheus.Operation
+	Version        string
+	Delivery       api.MessageDeliveryStatus
+	Reason         string
+	ReceiptOnly    bool
+	LookupAttempts int
+	Withdrawn      bool
+	Checked        bool
+}
+
+func confirmed(m api.Message) bool {
+	return m.DeliveryStatus != nil && (*m.DeliveryStatus == api.MessageDeliveryStatusDelivered || *m.DeliveryStatus == api.MessageDeliveryStatusRejected)
+}
+
+// Both the stream and the history lookup can confirm a clarification.
+func (f *follow) receipt(m api.Message) {
+	f.MessageID = m.ID
+	f.Delivery = *m.DeliveryStatus
+	f.Reason = ""
+	if m.Error != nil {
+		f.Reason = m.Error.Code
+	}
+}
+
+type state struct {
+	Workflow, Dialog  string
+	Generation        int64
+	Turn              int64
+	Version           string
+	Session           uuid.UUID
+	Run               uuid.UUID `json:",omitzero"`
+	Status            api.RunStatus
+	Stopped           bool
+	Cursor            int64
+	Tokens, RunTokens int64
+	LastRun           uuid.UUID
+	LastRunTokens     int64
+	MaxTokens         int64
+	Profile           string
+	LastProgress      uuid.UUID
+	Answers           []answerPart
+	Completion        *api.Run `json:",omitempty"`
+	Anchor            int64
+	History           []record
+	Queue             []request
+	Pending           *submission
+	Follow            []follow
+	Cancel            *orpheus.Operation
+	CancelChecks      int
+	CancelRequested   bool
+}
+
+func (s *state) active() bool { return s.Run != uuid.Nil }
+
+// A finished run can retain its ID while we collect the remaining answer parts.
+func (s *state) canReportProgress() bool {
+	return s.active() && s.Cancel == nil && s.Status != api.RunStatusFinalizing &&
+		s.Status != api.RunStatusCancelling && len(s.Answers) == 0
+}
+
+func (s *state) hasWork() bool {
+	return s.active() || s.Pending != nil || s.Cancel != nil || len(s.Queue) > 0 ||
+		slices.ContainsFunc(s.Follow, func(f follow) bool { return !f.Withdrawn })
+}
+
+func (s *state) dropSession() {
+	s.Session = uuid.Nil
+	s.Completion = nil
+	s.Cursor = 0
+	s.Version = ""
+	s.Tokens = 0
+	s.RunTokens = 0
+	s.LastRun = uuid.Nil
+	s.LastRunTokens = 0
+	s.MaxTokens = 0
+	s.Profile = ""
+}
+
+func (s *state) remember(rec record) {
+	// Receipts may arrive after a later request. Keep each run's requests
+	// before its answer, preserving the order of confirmations within each.
+	i := len(s.History)
+	for i > 0 {
+		prev := s.History[i-1]
+		if prev.Turn < rec.Turn || prev.Turn == rec.Turn && (rec.Role == "previous_agent_answer" || prev.Role == "previous_request") {
+			break
+		}
+		i--
+	}
+	s.History = slices.Insert(s.History, i, rec)
+	size := 0
+	for i, v := range slices.Backward(s.History) {
+		size += len(v.Text)
+		if size > 128<<10 || len(s.History)-i > 64 {
+			s.History = s.History[i+1:]
+			break
+		}
+	}
+}
+
+func (s *state) key() string { return s.Workflow + "/" + s.Dialog }
+
+// Keep the original key for stream and history receipts, never for a new POST.
+func (s *state) trackReceipt(p *submission) {
+	op := p.Op
+	op.Body = nil
+	s.Follow = append(s.Follow, follow{Op: op, Request: p.Request, ReceiptOnly: true})
+}
+
+func (s *state) stop(reset bool) {
+	if s.Cancel == nil && s.Completion == nil {
+		if s.active() {
+			s.Cancel = &orpheus.Operation{SessionID: s.Session, RunID: s.Run}
+		} else if s.Pending != nil && !s.Pending.Unsent && s.Pending.Op.RunID == uuid.Nil {
+			op := s.Pending.Op
+			op.Body = nil
+			s.Cancel = &op
+		}
+	}
+	s.Queue = nil
+	if reset {
+		s.Follow = nil
+	} else {
+		// Keep receipts for history only. A stopped clarification must
+		// never become a new task, even if its POST is still in flight.
+		if p := s.Pending; p != nil && !p.Unsent && p.Op.RunID != uuid.Nil {
+			s.trackReceipt(p)
+		}
+		for i := range s.Follow {
+			s.Follow[i].Withdrawn = true
+		}
+	}
+	// Keep only a run creation awaiting acceptance. A clarification targets
+	// an existing run and its late acknowledgement must not restore it.
+	if p := s.Pending; !reset && p != nil && p.Op.RunID == uuid.Nil && s.Cancel != nil && p.Op.Key == s.Cancel.Key {
+		s.Pending.Op.Body = nil
+	} else {
+		s.Pending = nil
+	}
+	// /stop keeps the binding until the stream or the cancellation lookup wins.
+	if reset {
+		s.Run = uuid.Nil
+		s.Answers = nil
+		s.LastProgress = uuid.Nil
+		s.Generation++
+		s.Anchor = 0
+		s.History = nil
+		s.dropSession()
+		s.Status = ""
+	}
+}
+
+func render(role string, id, author int64, dialog, text, manifest string) string {
+	// The header consists of trusted enums and validated decimal IDs only.
+	h := fmt.Sprintf("---\nrole: %s\nid: %d\ndialog_id: %q\n", role, id, dialog)
+	if author != 0 {
+		h += fmt.Sprintf("sender_id: %d\n", author)
+	}
+	if manifest != "" {
+		h += "file_manifest: " + manifest + "\n"
+	}
+	return h + "---\n" + text
+}
+
+func (s *state) reusable(w *config.Workflow) bool {
+	return s.Session != uuid.Nil && s.Version == w.Version && s.Tokens < w.MaxTokens
+}
+
+// A nonempty notice rejects the input. A nil submission without a notice waits.
+func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalog) (*submission, string) {
+	req := s.Queue[0]
+	m := req.Input
+	if len(m.Files) > 0 && w.BeforeRun == "" {
+		return nil, lang.Text("files_disabled")
+	}
+	if len(m.Files) > w.Files.MaxCount {
+		return nil, lang.Format("files_limit", localize.Data{Limit: int64(w.Files.MaxCount)})
+	}
+	reusable := s.reusable(w)
+	if s.active() {
+		if !reusable || s.Status != api.RunStatusRunning || s.Stopped || len(m.Files) > 0 {
+			return nil, ""
+		}
+	} else if !reusable {
+		s.dropSession()
+	}
+	op := orpheus.Operation{
+		Key: uuid.New(), SessionID: s.Session, RunID: s.Run,
+		Namespace:   "bitrix24/" + w.ID,
+		ExternalKey: fmt.Sprintf("%s/%d/%s/%d", portal, w.Bot.ID, s.key(), s.Generation),
+	}
+	key := op.Key.String()
+	manifest := fileManifest(w, portal, key, m)
+	messages := s.messages(m, key, manifest.Path())
+	var body any
+	if s.active() {
+		body = api.SendMessage{Messages: messages}
+	} else {
+		var env *map[string]string
+		if w.BeforeRun != "" {
+			data, err := json.Marshal(manifest)
+			if err != nil {
+				return nil, lang.Text("files_failed")
+			}
+			env = &map[string]string{"B24_INPUT_MANIFEST": string(data)}
+		}
+		var services *[]string
+		if len(manifest.Files) > 0 {
+			services = &[]string{w.Files.Service}
+		}
+		if s.Session != uuid.Nil {
+			body = api.CreateRun{Messages: messages, InputFingerprint: &key, Env: env, Services: services}
+		} else {
+			body = api.CreateSession{
+				Namespace: &op.Namespace, ExternalKey: &op.ExternalKey, AllowMultipleRuns: new(true),
+				InputFingerprint: &key, Messages: messages, Env: env, Services: services,
+				Configuration: sessionConfig(w),
+			}
+		}
+	}
+	data, err := json.Marshal(body)
+	if err != nil {
+		return nil, lang.Text("request_failed")
+	}
+	if len(data) > 1<<20 {
+		return nil, lang.Text("too_large")
+	}
+	op.Body = data
+	return &submission{Unsent: true, Op: op, Request: req, Version: w.Version, Profile: w.Profile, MaxTokens: w.MaxTokens}, ""
+}
+
+func sessionConfig(w *config.Workflow) api.ConfigurationInput {
+	box := api.SandboxInput{Template: w.Template}
+	if len(w.Services) > 0 {
+		box.Services = &w.Services
+	}
+	var hooks *api.HooksInput
+	if w.BeforeRun != "" {
+		hooks = &api.HooksInput{BeforeRun: &w.BeforeRun, TimeoutSeconds: &w.HookTimeout}
+	}
+	return api.ConfigurationInput{
+		Agent:   api.AgentInput{Profile: w.Profile, Instructions: &w.Instructions},
+		Sandbox: box,
+		Hooks:   hooks,
+		Limits:  &api.LimitsInput{RunTimeoutSeconds: &w.Timeout, MaxSessionTokens: &w.MaxTokens},
+	}
+}
+
+func fileManifest(w *config.Workflow, portal, key string, m bitrix24.Input) sandbox.Manifest {
+	if w.BeforeRun == "" {
+		return sandbox.Manifest{}
+	}
+	manifest := sandbox.Manifest{
+		Portal: portal, Bot: w.Bot.ID, Batch: key, MaxFile: w.Files.MaxFile, MaxBatch: w.Files.MaxBatch,
+		Files: make([]sandbox.File, len(m.Files)),
+	}
+	for i, id := range m.Files {
+		manifest.Files[i] = sandbox.File{Message: m.ID, ID: id}
+	}
+	return manifest
+}
+
+func (s *state) messages(m bitrix24.Input, key, ref string) []api.TextMessage {
+	var messages []api.TextMessage
+	if s.Session == uuid.Nil {
+		for _, h := range s.History {
+			messages = append(messages, api.TextMessage{Text: render(h.Role, h.ID, h.Author, s.Dialog, h.Text, "")})
+		}
+	}
+	messages = append(messages, api.TextMessage{ExternalKey: &key, Text: render("request", m.ID, m.Author, m.Dialog, requestText(m), ref)})
+	return messages
+}
+
+func requestText(m bitrix24.Input) string {
+	if m.Reply <= 0 || m.Quote == "" {
+		return m.Text
+	}
+	quote, _ := json.Marshal(m.Quote)
+	return fmt.Sprintf("%s\n\n> Quoted message %d, author %d: %s", m.Text, m.Reply, m.ReplyAuthor, quote)
+}
+
+func (s *state) rememberRequest(m bitrix24.Input) {
+	s.remember(record{"previous_request", requestText(m), m.ID, m.Author, s.Turn})
+}
+
+func (s *state) accept(p *submission, a api.Accepted) {
+	s.Pending = nil
+	if p.Op.RunID != uuid.Nil {
+		op := p.Op
+		op.Body = nil
+		s.Follow = append(s.Follow, follow{MessageID: a.MessageID, Request: p.Request, Op: op, Version: p.Version})
+		return
+	}
+	s.Session = a.SessionID
+	s.Run = a.RunID
+	s.Turn++
+	s.Status = api.RunStatusAccepted
+	s.Stopped = false
+	s.Version = p.Version
+	s.Profile = p.Profile
+	s.MaxTokens = p.MaxTokens
+	s.RunTokens = 0
+	s.LastProgress = uuid.Nil
+	s.Answers = nil
+	s.Anchor = p.Request.Input.ID
+	s.rememberRequest(p.Request.Input)
+}
+
+func (s *state) observeRun(r api.Run) {
+	s.Status = r.Status
+	s.Stopped = r.StopReason != nil && *r.StopReason != ""
+	s.account(&s.RunTokens, r.Usage.TotalTokens)
+}
+
+func (s *state) account(previous *int64, total int64) {
+	if total > *previous {
+		s.Tokens += total - *previous
+		*previous = total
+	}
+}
+
+func (s *state) finish(r api.Run, lang *localize.Catalog) string {
+	stopping := s.Cancel != nil && s.Cancel.RunID == r.ID && s.Cancel.SessionID == r.SessionID
+	if stopping {
+		s.clearCancel()
+	}
+	s.observeRun(r)
+	if !terminal(r.Status) {
+		return ""
+	}
+	if s.Completion != nil {
+		if r.FinalMessage == nil {
+			r.FinalMessage = s.Completion.FinalMessage
+		}
+		s.Completion = nil
+	}
+	s.LastRun, s.LastRunTokens = r.ID, s.RunTokens
+	s.Run = uuid.Nil
+	if r.Error != nil && (r.Error.Code == "context_lost" || r.Error.Code == "sandbox_lost") || r.StopReason != nil && *r.StopReason == "token_limit" {
+		s.dropSession()
+	}
+	if r.Status == api.RunStatusFailed {
+		return lang.Text("failed")
+	}
+	answer := s.answerText(r.FinalMessage)
+	if r.Status == api.RunStatusCancelled {
+		if r.StopReason != nil {
+			switch *r.StopReason {
+			case api.RunTimeout:
+				return lang.Format("timeout", localize.Data{Answer: answer})
+			case api.TokenLimit:
+				return lang.Format("budget", localize.Data{Answer: answer})
+			}
+		}
+		if answer != "" || stopping {
+			return answer
+		}
+		return lang.Text("cancelled")
+	}
+	if answer != "" {
+		return answer
+	}
+	return lang.Text("empty")
+}

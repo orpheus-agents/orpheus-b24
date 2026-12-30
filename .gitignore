@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+workflows.local/
+compose.override.yaml
+bin/
+__pycache__/
+*.pyc
+coverage.*
+.idea/
