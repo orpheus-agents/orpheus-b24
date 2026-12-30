@@ -823,7 +823,7 @@ func TestMissingSessionDuringClarification(t *testing.T) {
 }
 
 func TestReloadInFlightClarification(t *testing.T) {
-	for _, tc := range []string{"stream", "history", "history-retry", "rejected", "revoked"} {
+	for _, tc := range []string{"stream", "history", "history-retry", "history-slow", "rejected", "revoked"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := t.Context()
 			sid, rid, mid := uuid.New(), uuid.New(), uuid.New()
@@ -847,6 +847,14 @@ func TestReloadInFlightClarification(t *testing.T) {
 					if lookups.Add(1) == 1 && tc == "history-retry" {
 						w.WriteHeader(http.StatusServiceUnavailable)
 						return
+					}
+					if tc == "history-slow" {
+						// A valid receipt can arrive after the two-second /stop deadline.
+						select {
+						case <-time.After(2200 * time.Millisecond):
+						case <-r.Context().Done():
+							return
+						}
 					}
 					_, _ = fmt.Fprintf(w, `{"items":[{"type":"message","message":{"id":%q,"session_id":%q,"run_id":%q,"role":"user","delivery_status":"delivered","external_key":%q}}],"next_cursor":null}`, mid.String(), sid.String(), rid.String(), r.URL.Query().Get("message_external_key"))
 				default:
@@ -920,6 +928,9 @@ func TestReloadInFlightClarification(t *testing.T) {
 				}
 				var req api.CreateSession
 				must(t, json.Unmarshal(p.Op.Body, &req))
+				if tc == "history-slow" && lookups.Load() != 1 {
+					t.Fatal("slow receipt required more than one lookup")
+				}
 				if tc == "history-retry" && (lookups.Load() != 2 || len(x.s.Queue) != 1 || x.s.Queue[0].Input.ID != 4) {
 					t.Fatal("expected only the receipt lookup to be retried")
 				}

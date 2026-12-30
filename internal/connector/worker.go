@@ -275,7 +275,8 @@ func (c *Connector) verify(ctx context.Context, id string, f follow) error {
 	var lookupErr error
 	if f.Delivery == "" {
 		lookup := ctx
-		if f.Withdrawn || f.ReceiptOnly {
+		// Only /stop is best effort. Workflow changes need the full client timeout.
+		if f.Withdrawn {
 			var cancel context.CancelFunc
 			lookup, cancel = context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
