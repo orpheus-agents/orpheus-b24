@@ -13,7 +13,8 @@ with Go 1.27.5, sqlc, Python, OpenSSL and the linters.
 - `make smoke` builds the image and runs it on an isolated Docker network
   with PostgreSQL and simulated APIs. It checks migration, token rejection,
   recovery after a temporary outage, polling, one reply despite a lost
-  receipt, readiness and shutdown.
+  receipt, readiness and shutdown. It also checks a read-only container,
+  a rejected reload and two active bots after a valid SIGHUP.
 
 The tools use your UID and GID. Compose keeps the test database off host
 ports and removes it after the run. The checks use `compose.tools.yaml`

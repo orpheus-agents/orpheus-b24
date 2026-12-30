@@ -31,7 +31,7 @@ func TestSharedResetAndPrivateIsolation(t *testing.T) {
 	}}
 	must(t, c.ingest(ctx, 0, page))
 	must(t, c.update(ctx, first, func(x *change) error {
-		if len(x.s.Queue) != 2 || x.s.Generation != 0 || x.s.Queue[1].Input.Author != 2 {
+		if len(x.s.Queue) != 2 || x.s.Generation != 0 || x.s.Queue[1].Messages[0].Input.Author != 2 {
 			t.Fatal("wrong group membership")
 		}
 		return nil
@@ -47,7 +47,7 @@ func TestSharedResetAndPrivateIsolation(t *testing.T) {
 				if x.s.Generation != 1 || len(x.s.Queue) != 0 || len(x.s.History) != 0 {
 					t.Fatal("shared reset failed")
 				}
-			} else if len(x.s.Queue) != 1 || x.s.Queue[0].Input.Dialog != chat || x.s.Generation != 0 {
+			} else if len(x.s.Queue) != 1 || x.s.Queue[0].Messages[0].Input.Dialog != chat || x.s.Generation != 0 {
 				t.Fatal("private message affected by group reset")
 			}
 			return nil
@@ -181,7 +181,7 @@ func TestProtectedEditsAndInvalidOffset(t *testing.T) {
 	page.NextOffset = 4
 	must(t, c.ingest(ctx, 0, page))
 	must(t, c.update(ctx, first, func(x *change) error {
-		if len(x.s.Queue) != 1 || !strings.Contains(x.s.Queue[0].Input.Text, "original") {
+		if len(x.s.Queue) != 1 || !strings.Contains(x.s.Queue[0].Messages[0].Input.Text, "original") {
 			t.Fatal("another user modified the task")
 		}
 		return nil
@@ -361,7 +361,7 @@ func TestGroupRevocationAcrossRestart(t *testing.T) {
 	send(2, 2, "")
 	send(3, 2, "status")
 	must(t, c.update(ctx, first, func(x *change) error {
-		if len(x.s.Queue) != 2 || x.s.Queue[1].Input.Author != 2 {
+		if len(x.s.Queue) != 2 || x.s.Queue[1].Messages[0].Input.Author != 2 {
 			t.Fatal("participants did not share the queue")
 		}
 		return nil
@@ -373,7 +373,7 @@ func TestGroupRevocationAcrossRestart(t *testing.T) {
 		send(4+i, 2, cmd)
 	}
 	must(t, c.update(ctx, first, func(x *change) error {
-		if x.s.Generation != 0 || len(x.s.Queue) != 1 || x.s.Queue[0].Input.Author != 1 {
+		if x.s.Generation != 0 || len(x.s.Queue) != 1 || x.s.Queue[0].Messages[0].Input.Author != 1 {
 			t.Fatal("revoked participant affected another user's request")
 		}
 		return nil
@@ -434,7 +434,7 @@ func TestServiceAccountInUnrestrictedGroup(t *testing.T) {
 	e.Data = json.RawMessage(strings.Replace(string(e.Data), `"user":{`, `"user":{"bot":false,"connector":true,`, 1))
 	must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{e, event(2, 12, "human")}}))
 	must(t, c.update(ctx, first, func(x *change) error {
-		if len(x.s.Queue) != 1 || x.s.Queue[0].Input.Author != 12 {
+		if len(x.s.Queue) != 1 || x.s.Queue[0].Messages[0].Input.Author != 12 {
 			t.Fatal("wrong group membership")
 		}
 		return nil
@@ -530,7 +530,7 @@ func TestCancellationRejectionReleasesChat(t *testing.T) {
 			must(t, c.step(ctx, first))
 			must(t, c.update(ctx, first, func(x *change) error {
 				p := x.s.Pending
-				if x.s.active() || x.s.Cancel != nil || p == nil || p.Op.SessionID != uuid.Nil || p.Request.Input.ID != 3 || calls.Load() != 1 {
+				if x.s.active() || x.s.Cancel != nil || p == nil || p.Op.SessionID != uuid.Nil || p.Request.Messages[0].Input.ID != 3 || calls.Load() != 1 {
 					t.Fatal("cancellation blocked new work")
 				}
 				if strings.Contains(string(p.Op.Body), "old task") != (cmd == "stop") {
@@ -623,7 +623,7 @@ func TestClarificationHistory(t *testing.T) {
 			}
 			must(t, c.step(ctx, first))
 			must(t, c.update(ctx, first, func(x *change) error {
-				if tc == "next" && (x.s.Pending == nil || x.s.Pending.Request.Input.ID != 4 || lookups.Load() > 1) {
+				if tc == "next" && (x.s.Pending == nil || x.s.Pending.Request.Messages[0].Input.ID != 4 || lookups.Load() > 1) {
 					t.Fatal("history blocked the next request")
 				}
 				want := tc == "stopped" || tc == "delivered" || tc == "temporary"
@@ -734,7 +734,7 @@ func TestRunAccessDenied(t *testing.T) {
 			must(t, c.step(ctx, first))
 			must(t, c.update(ctx, first, func(x *change) error {
 				p := x.s.Pending
-				if x.s.active() || p == nil || p.Op.SessionID != uuid.Nil || p.Request.Input.ID != 2 || len(x.s.History) != 1 {
+				if x.s.active() || p == nil || p.Op.SessionID != uuid.Nil || p.Request.Messages[0].Input.ID != 2 || len(x.s.History) != 1 {
 					t.Fatal("new work blocked or original task replayed")
 				}
 				return nil
@@ -811,10 +811,10 @@ func TestMissingSessionDuringClarification(t *testing.T) {
 					t.Fatal("blocked next session")
 				}
 				if tc == "accepted" {
-					if p.Request.Input.ID != 3 || len(x.s.Queue) != 0 {
+					if p.Request.Messages[0].Input.ID != 3 || len(x.s.Queue) != 0 {
 						t.Fatal("replayed accepted clarification")
 					}
-				} else if p.Request.Input.ID != 2 || len(x.s.Queue) != 1 || x.s.Queue[0].Input.ID != 3 {
+				} else if p.Request.Messages[0].Input.ID != 2 || len(x.s.Queue) != 1 || x.s.Queue[0].Messages[0].Input.ID != 3 {
 					t.Fatal("lost, duplicated or reordered clarification")
 				}
 				return nil
@@ -934,7 +934,7 @@ func TestReloadInFlightClarification(t *testing.T) {
 			must(t, c.step(ctx, first))
 			must(t, c.update(ctx, first, func(x *change) error {
 				p := x.s.Pending
-				if posts.Load() != 1 || len(x.s.Follow) != 0 || p == nil || p.Request.Input.ID != 3 || p.Op.SessionID != uuid.Nil {
+				if posts.Load() != 1 || len(x.s.Follow) != 0 || p == nil || p.Request.Messages[0].Input.ID != 3 || p.Op.SessionID != uuid.Nil {
 					t.Fatal("expected only the new request in a replacement session")
 				}
 				var req api.CreateSession
@@ -942,7 +942,7 @@ func TestReloadInFlightClarification(t *testing.T) {
 				if tc == "history-slow" && lookups.Load() != 1 {
 					t.Fatal("slow receipt required more than one lookup")
 				}
-				if tc == "history-retry" && (lookups.Load() != 2 || len(x.s.Queue) != 1 || x.s.Queue[0].Input.ID != 4) {
+				if tc == "history-retry" && (lookups.Load() != 2 || len(x.s.Queue) != 1 || x.s.Queue[0].Messages[0].Input.ID != 4) {
 					t.Fatal("expected only the receipt lookup to be retried")
 				}
 				if tc == "stream" || tc == "accepted-delivered" || history {
@@ -1067,7 +1067,7 @@ func TestRejectedClarificationFromStream(t *testing.T) {
 				}
 				switch tc {
 				case "accepted", "before-response":
-					if len(s.Queue) != 2 || !s.Queue[0].Transferred || s.Queue[0].Input.ID != 2 || s.Queue[1].Input.ID != 3 {
+					if len(s.Queue) != 2 || !s.Queue[0].Transferred || s.Queue[0].Messages[0].Input.ID != 2 || s.Queue[1].Messages[0].Input.ID != 3 {
 						t.Fatal("clarification lost, duplicated or out of order")
 					}
 				case "withdrawn":
@@ -1075,7 +1075,7 @@ func TestRejectedClarificationFromStream(t *testing.T) {
 						t.Fatal("restored a stopped clarification")
 					}
 				default:
-					if len(s.Queue) != 1 || s.Queue[0].Input.ID != 3 {
+					if len(s.Queue) != 1 || s.Queue[0].Messages[0].Input.ID != 3 {
 						t.Fatal("unsafe transfer")
 					}
 				}
@@ -1300,7 +1300,7 @@ func TestClarificationReceiptAfterTerminalEvent(t *testing.T) {
 					if len(s.Queue) != 0 || (len(s.History) == 2) != (tc == "delivered") {
 						t.Fatal("wrong delivery state")
 					}
-				} else if len(s.Queue) != 1 || !s.Queue[0].Transferred || s.Queue[0].Input.ID != 2 {
+				} else if len(s.Queue) != 1 || !s.Queue[0].Transferred || s.Queue[0].Messages[0].Input.ID != 2 {
 					t.Fatal("lost late rejection")
 				}
 				return nil

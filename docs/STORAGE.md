@@ -83,14 +83,24 @@ After a disconnect, the connector checks the run over REST. A finished run expos
 
 If the session becomes inaccessible, the connector sends any result confirmed during `/stop` together with saved answer parts. Without a confirmed result, it warns the chat. The next request starts a fresh session with [recent history](WORKFLOWS.md#sessions-and-history).
 
+If a requester or a contributor to the submitted context loses access before
+Orpheus confirms a run, the connector looks up the run and requests cancellation
+if it is active. Discussion and files trimmed from the request do not trigger
+cancellation. If any requester still has access, the chat receives one warning
+without the original content.
+Check the result in Orpheus before trying again.
+
 If a workflow changes while a clarification is in flight, the connector
 checks delivery for senders who still have access, even after HTTP 202.
-It never starts a new task from a rejected clarification under new settings.
+If only access changes, the remaining authors keep their part of the batch.
+Earlier discussion from permitted participants stays with the next request.
+The connector can transfer it only after a confirmed rejection because
+the run ended before delivery. A revision change rules out transfer.
 Once the old run ends,
 it looks up any missing receipt using the original idempotency key and the
 standard 30-second client timeout. After a temporary failure, retries start
 after 2 seconds and the delay doubles up to 64 seconds.
-Only the lookup repeats. The connector never resubmits that clarification.
+Only the lookup repeats. The connector never retries the original POST.
 Queued requests wait across restarts. After a successful lookup or permanent
 refusal, the replacement session includes only confirmed deliveries.
 

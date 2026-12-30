@@ -134,7 +134,7 @@ docker compose ps -a
 
 ```sh
 curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8083/readyz
-curl -fsS http://127.0.0.1:8083/metrics | grep '^orpheus_b24_last_poll_timestamp_seconds '
+curl -fsS http://127.0.0.1:8083/metrics | grep '^orpheus_b24_last_poll_timestamp_seconds'
 ```
 
 ## 4. Grant access and test
@@ -142,7 +142,7 @@ curl -fsS http://127.0.0.1:8083/metrics | grep '^orpheus_b24_last_poll_timestamp
 1. Send `/id` in a private chat with the bot. Copy your **user ID**.
 2. Set `allowed_user_ids: [12]` in `workflows.local/assistant.md`, replacing
    `12` with your ID. Keep `allowed_chat_ids: []` for private chats only.
-3. Run `docker compose restart connector` to reload the workflow.
+3. Run `docker compose kill -s HUP connector` to reload the workflow.
 4. Send `/help` to see all five commands. Ask a short question and check
    the answer in chat and the completed run in Orpheus.
 
@@ -168,5 +168,4 @@ the original message is missing, the bot can reply without the quote.
 | `/new` | Resets the chat for everyone, cancels work and drops pending replies. Does not recall delivered messages. |
 
 Only `/id` is public. Allowed users share one group conversation. Private chats
-stay separate. During a task the agent can receive a text clarification. If
-it cannot accept one, the connector queues the text for another run.
+stay separate. During a task the agent can receive text and [file clarifications](WORKFLOWS.md#restore-and-clarify). If it cannot accept one, the connector queues the request for another run.

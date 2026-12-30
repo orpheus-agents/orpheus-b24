@@ -23,7 +23,7 @@ func TestImportPendingTracksReset(t *testing.T) {
 	runningTask(t, c, uuid.New(), uuid.New(), file)
 	var check db.ImportPendingParams
 	must(t, c.update(ctx, first, func(x *change) error {
-		p, notice := x.s.plan(c.Routes.Chat("chat7"), c.Portal, c.messages, true)
+		p, notice, _ := x.s.prepare(c.Routes.Chat("chat7"), c.Portal, c.messages, true)
 		if p == nil || p.Import == nil {
 			t.Fatal(notice)
 		}
@@ -47,7 +47,7 @@ func TestImportPendingTracksReset(t *testing.T) {
 }
 
 func TestInterruptBlockedImport(t *testing.T) {
-	for _, cmd := range []string{"stop", "new"} {
+	for _, cmd := range []string{"stop", "new", "lost", "completed"} {
 		t.Run(cmd, func(t *testing.T) {
 			started := make(chan struct{})
 			interrupted := make(chan struct{})
@@ -58,6 +58,11 @@ func TestInterruptBlockedImport(t *testing.T) {
 				if strings.HasSuffix(r.URL.Path, "/cancel") {
 					close(cancelled)
 					_ = json.NewEncoder(w).Encode(api.Cancelled{RunID: rid, Status: api.RunStatusCancelled})
+					return
+				}
+				if strings.HasSuffix(r.URL.Path, "/events/stream") || strings.HasSuffix(r.URL.Path, rid.String()) {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"error":{"code":"session_not_found"}}`))
 					return
 				}
 				close(started)
@@ -73,7 +78,7 @@ func TestInterruptBlockedImport(t *testing.T) {
 			c.Box = &sandbox.Access{}
 			file := event(2, 1, "photo")
 			file.Data = []byte(strings.Replace(string(file.Data), `"params":[]`, `"params":{"FILE_ID":[19]}`, 1))
-			runningTask(t, c, sid, rid, file)
+			sub := runningTask(t, c, sid, rid, file)
 			must(t, c.step(ctx, first))
 			done := make(chan error, 1)
 			go func() { done <- c.step(ctx, first) }()
@@ -83,26 +88,46 @@ func TestInterruptBlockedImport(t *testing.T) {
 				t.Fatal("import did not start")
 			}
 
-			page := bitrix24.Page{NextOffset: 4, Events: []bitrix24.Event{command(3, cmd)}}
-			_, err := c.DB.Exec(ctx, "ALTER TABLE b24_sources ADD CONSTRAINT force_rollback CHECK (next_offset < 4)")
-			must(t, err)
-			if c.ingest(ctx, 3, page) == nil {
-				t.Fatal("expected a rolled back page")
+			switch cmd {
+			case "lost":
+				must(t, c.observe(ctx, sub))
+			case "completed":
+				must(t, c.update(ctx, first, func(x *change) error {
+					return x.runUpdate(api.Run{ID: rid, SessionID: sid, Status: api.RunStatusCompleted})
+				}))
+			default:
+				page := bitrix24.Page{NextOffset: 4, Events: []bitrix24.Event{command(3, cmd)}}
+				_, err := c.DB.Exec(ctx, "ALTER TABLE b24_sources ADD CONSTRAINT force_rollback CHECK (next_offset < 4)")
+				must(t, err)
+				if c.ingest(ctx, 3, page) == nil {
+					t.Fatal("expected a rolled back page")
+				}
+				_, err = c.DB.Exec(ctx, "ALTER TABLE b24_sources DROP CONSTRAINT force_rollback")
+				must(t, err)
+				select {
+				case <-interrupted:
+					t.Fatal("rolled back command stopped the import")
+				case <-time.After(50 * time.Millisecond):
+				}
+				must(t, c.ingest(ctx, 3, page))
 			}
-			_, err = c.DB.Exec(ctx, "ALTER TABLE b24_sources DROP CONSTRAINT force_rollback")
-			must(t, err)
-			select {
-			case <-interrupted:
-				t.Fatal("rolled back command stopped the import")
-			case <-time.After(50 * time.Millisecond):
-			}
-			must(t, c.ingest(ctx, 3, page))
 			select {
 			case <-interrupted:
 			case <-time.After(2 * time.Second):
 				t.Fatal("command blocked behind import")
 			}
 			must(t, <-done)
+			if cmd == "lost" || cmd == "completed" {
+				must(t, c.recover(ctx))
+				must(t, c.update(ctx, first, func(x *change) error {
+					s := &x.s
+					if s.active() || s.Pending != nil || len(s.Queue) != 1 || !s.Queue[0].contains(2, 1) || s.Queue[0].fileCount() != 1 {
+						t.Fatal("lost or duplicated the pending attachment")
+					}
+					return nil
+				}))
+				return
+			}
 			must(t, c.update(ctx, first, func(x *change) error {
 				if x.s.Cancel == nil || x.s.Cancel.RunID != rid || x.s.Pending != nil || len(x.s.Queue) != 0 {
 					t.Fatal("import replaced a committed cancellation")

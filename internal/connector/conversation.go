@@ -15,19 +15,29 @@ import (
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
-// Queue entries stay editable until the batch's first POST. A clarification
-// has one receipt for the whole batch, even when several authors contributed.
-func (r request) items() []request {
-	tail := r.More
-	r.More = nil
-	return append([]request{r}, tail...)
+func newMessage(m bitrix24.Input, discussion []record) queuedMessage {
+	return queuedMessage{Input: m, Received: time.Now().UnixMilli(), Context: discussion}
+}
+
+func single(m queuedMessage) request {
+	return request{Messages: []queuedMessage{m}}
+}
+
+// Split unsubmitted messages so edits or changed settings can regroup them.
+func (s *state) prepend(r request) {
+	if r.WaitForEnd || r.Transferred || len(r.Messages) == 1 {
+		s.Queue = slices.Insert(s.Queue, 0, r)
+		return
+	}
+	items := make([]request, len(r.Messages))
+	for i, m := range r.Messages {
+		items[i] = single(m)
+	}
+	s.Queue = slices.Insert(s.Queue, 0, items...)
 }
 
 func (r request) any(test func(bitrix24.Input) bool) bool {
-	if test(r.Input) {
-		return true
-	}
-	for _, item := range r.More {
+	for _, item := range r.Messages {
 		if test(item.Input) {
 			return true
 		}
@@ -39,8 +49,12 @@ func (r request) contains(id, author int64) bool {
 	return r.any(func(m bitrix24.Input) bool { return m.ID == id && m.Author == author })
 }
 
+func (r request) includes(m bitrix24.Input) bool {
+	return r.contains(m.ID, m.Author) || r.hasContext(func(h record) bool { return h.ID == m.ID && h.Author == m.Author })
+}
+
 func (r request) hasContext(test func(record) bool) bool {
-	for _, item := range r.items() {
+	for _, item := range r.Messages {
 		if slices.ContainsFunc(item.Context, test) {
 			return true
 		}
@@ -49,14 +63,14 @@ func (r request) hasContext(test func(record) bool) bool {
 }
 
 func (r request) fileCount() int {
-	n := len(r.Input.Files)
-	for _, item := range r.More {
+	n := 0
+	for _, item := range r.Messages {
 		n += len(item.Input.Files)
 	}
 	return n
 }
 
-func (r request) instant() time.Time {
+func (r queuedMessage) instant() time.Time {
 	ms := r.Input.Sent
 	if ms <= 0 || ms > r.Received {
 		ms = r.Received
@@ -64,31 +78,35 @@ func (r request) instant() time.Time {
 	return time.UnixMilli(ms)
 }
 
-func (r request) deadline(w *config.Workflow) time.Time {
-	if r.WaitForEnd || r.Transferred || w.BatchWindow <= 0 {
-		return time.Time{}
-	}
-	return r.instant().Add(w.BatchWindow)
+func (r request) canBatch() bool {
+	return !r.WaitForEnd && !r.Transferred && len(r.Messages) == 1
 }
 
-func (s *state) batch(w *config.Workflow) request {
-	r := s.Queue[0]
-	if r.WaitForEnd || r.Transferred || len(r.More) > 0 || w.BatchWindow == 0 {
-		return r
+func (r request) deadline(w *config.Workflow) time.Time {
+	if !r.canBatch() || w.BatchWindow <= 0 {
+		return time.Time{}
 	}
+	return r.Messages[0].instant().Add(w.BatchWindow)
+}
+
+func (s *state) batch(w *config.Workflow) (request, int) {
+	r := s.Queue[0]
 	end := r.deadline(w)
-	files := len(r.Input.Files)
+	if end.IsZero() {
+		return r, 1
+	}
+	files := r.fileCount()
 	for _, next := range s.Queue[1:] {
-		if next.WaitForEnd || next.Transferred || next.instant().After(end) || len(r.More)+1 >= maxMessages {
+		if !next.canBatch() || next.Messages[0].instant().After(end) || len(r.Messages) >= maxMessages {
 			break
 		}
-		files += len(next.Input.Files)
+		files += next.fileCount()
 		if files > w.Files.MaxCount || files > 0 && w.BeforeRun == "" {
 			break
 		}
-		r.More = append(r.More, next)
+		r.Messages = append(r.Messages, next.Messages...)
 	}
-	return r
+	return r, len(r.Messages)
 }
 
 func fromInput(role string, m bitrix24.Input) record {
@@ -155,56 +173,146 @@ func (s *state) discussed(id int64) bool {
 		return true
 	}
 	for _, r := range s.Queue {
-		if slices.ContainsFunc(r.Context, has) {
+		if r.hasContext(has) {
 			return true
 		}
 	}
 	return false
 }
 
+// Only retained, unsent discussion can become a request. Keep the
+// discussion before the edit with it and leave later messages in place.
 func (s *state) editDiscussion(m bitrix24.Input) {
-	edit := func(rows []record) []record {
-		for i, h := range rows {
+	edit := func(rows *[]record) *queuedMessage {
+		for i, h := range *rows {
 			if h.ID != m.ID || h.Author != m.Author {
 				continue
 			}
-			if m.Change == bitrix24.Delete || strings.TrimSpace(m.Text) == "" {
-				return slices.Delete(rows, i, i+1)
+			m.Sent = h.Sent
+			switch {
+			case m.Change == bitrix24.Delete || strings.TrimSpace(m.Text) == "" && len(m.Files) == 0:
+				*rows = slices.Delete(*rows, i, i+1)
+			case m.Mention:
+				r := newMessage(m, (*rows)[:i:i])
+				*rows = (*rows)[i+1:]
+				return &r
+			default:
+				(*rows)[i] = fromInput("discussion", m)
+				*rows = fitContext(*rows, s.budget)
 			}
-			rows[i] = fromInput("discussion", m)
+			break
 		}
-		return rows
+		return nil
 	}
-	s.Discussion = edit(s.Discussion)
+	if m := edit(&s.Discussion); m != nil {
+		s.Queue = append(s.Queue, single(*m))
+		return
+	}
 	for i := range s.Queue {
-		s.Queue[i].Context = edit(s.Queue[i].Context)
+		q := &s.Queue[i]
+		for pos := range q.Messages {
+			if m := edit(&q.Messages[pos].Context); m != nil {
+				if q.canBatch() {
+					s.Queue = slices.Insert(s.Queue, i, single(*m))
+				} else {
+					q.Messages = slices.Insert(q.Messages, pos, *m)
+				}
+				return
+			}
+		}
 	}
 }
 
-func (s *state) recheckContext(w *config.Workflow, revoked func(bitrix24.Input) bool) {
+// Pass discussion from removed requests to the next surviving request,
+// even when it belongs to a later batch.
+func (s *state) filterBatch(r *request, remove func(bitrix24.Input) bool, prior []record) (bool, []record) {
+	kept := r.Messages[:0]
+	for _, item := range r.Messages {
+		if remove(item.Input) {
+			prior = append(prior, item.Context...)
+			continue
+		}
+		if len(prior) > 0 {
+			item.Context = fitContext(append(prior, item.Context...), s.budget)
+			prior = nil
+		}
+		kept = append(kept, item)
+	}
+	r.Messages = kept
+	return len(kept) > 0, prior
+}
+
+func (s *state) removeQueued(i int, remove func(bitrix24.Input) bool) {
+	keep, prior := s.filterBatch(&s.Queue[i], remove, nil)
+	if keep {
+		i++
+	} else {
+		s.Queue = slices.Delete(s.Queue, i, i+1)
+	}
+	s.carryDiscussion(i, prior)
+}
+
+func (s *state) carryDiscussion(i int, prior []record) {
+	if len(prior) == 0 {
+		return
+	}
+	next := &s.Discussion
+	if i < len(s.Queue) {
+		next = &s.Queue[i].Messages[0].Context
+	}
+	*next = fitContext(append(prior, (*next)...), s.budget)
+}
+
+func (s *state) recheckAccess(w *config.Workflow, revoked func(bitrix24.Input) bool, excluded func(record) bool) {
 	filter := func(rows []record) []record {
-		return fitContext(slices.DeleteFunc(rows, func(r record) bool {
-			return r.Role == "discussion" && (!w.GroupContext || revoked(bitrix24.Input{Dialog: s.Dialog, Author: r.Author}))
-		}), w.ContextTokens)
+		return fitContext(slices.DeleteFunc(rows, excluded), w.ContextTokens)
 	}
 	s.Discussion = filter(s.Discussion)
 	s.History = filter(s.History)
-	clean := func(r *request) {
-		r.Context = filter(r.Context)
-		for j := range r.More {
-			r.More[j].Context = filter(r.More[j].Context)
+	filterDiscussion := func(r request) {
+		for i := range r.Messages {
+			item := &r.Messages[i]
+			item.Context = filter(item.Context)
 		}
 	}
-	for i := range s.Queue {
-		clean(&s.Queue[i])
+	if s.Pending != nil {
+		// The original request may retain discussion omitted from the POST.
+		filterDiscussion(s.Pending.Request)
 	}
-	for i := range s.Follow {
-		clean(&s.Follow[i].Request)
+	for i := len(s.Queue) - 1; i >= 0; i-- {
+		r := &s.Queue[i]
+		filterDiscussion(*r)
+		if r.any(revoked) {
+			s.removeQueued(i, revoked)
+		}
 	}
+
+	// All authors in a clarification share one delivery receipt. Keep the
+	// original key and delivery status even when the first author loses access.
+	kept := s.Follow[:0]
+	var prior []record
+	for _, f := range s.Follow {
+		filterDiscussion(f.Request)
+		var keep bool
+		keep, prior = s.filterBatch(&f.Request, revoked, prior)
+		if !keep {
+			continue
+		}
+		if f.Version != w.Version {
+			f.ReceiptOnly = true
+		}
+		kept = append(kept, f)
+	}
+	s.Follow = kept
+	if p := s.Pending; len(prior) > 0 && p != nil && p.Unsent {
+		s.prepend(p.Request)
+		s.Pending = nil
+	}
+	s.carryDiscussion(0, prior)
 }
 
 func (s *state) rememberRequest(req request) {
-	for _, item := range req.items() {
+	for _, item := range req.Messages {
 		for _, h := range item.Context {
 			h.Turn = s.Turn
 			s.remember(h)
@@ -217,7 +325,7 @@ func (s *state) rememberRequest(req request) {
 
 // Attach current files in request order, then restore recent files with
 // the remaining slots. A message either gets all its files or none.
-func fileManifest(w *config.Workflow, portal, key string, rows []record) (sandbox.Manifest, map[int64]string) {
+func fileManifest(w *config.Workflow, portal, key, dialog string, rows []record) (sandbox.Manifest, map[int64]string) {
 	if w.BeforeRun == "" {
 		return sandbox.Manifest{}, nil
 	}
@@ -236,7 +344,7 @@ func fileManifest(w *config.Workflow, portal, key string, rows []record) (sandbo
 		}
 	}
 	for _, r := range slices.Backward(rows) {
-		if r.Role == "previous_request" {
+		if r.Role == "previous_request" && w.AllowsAuthor(dialog, r.Author) {
 			attach(r)
 		}
 	}
@@ -248,28 +356,33 @@ func fileManifest(w *config.Workflow, portal, key string, rows []record) (sandbo
 	return m, paths
 }
 
-func (s *state) messages(w *config.Workflow, portal, key string, req request) ([]api.TextMessage, sandbox.Manifest) {
+func (s *state) inputRows(w *config.Workflow, req request) []record {
 	var rows []record
 	if s.Session == uuid.Nil {
 		rows = slices.Clone(s.History)
 	}
-	for _, item := range req.items() {
+	for _, item := range req.Messages {
 		rows = append(rows, item.Context...)
 		rows = append(rows, fromInput("request", item.Input))
 	}
-	rows = fitContext(rows, w.ContextTokens)
-	if len(rows) == 0 {
-		return nil, sandbox.Manifest{}
-	}
-	manifest, paths := fileManifest(w, portal, key, rows)
+	return fitContext(rows, w.ContextTokens)
+}
+
+func (p *submission) renderMessages(w *config.Workflow, portal, key, dialog string, rows []record, active bool) ([]api.TextMessage, sandbox.Manifest) {
+	manifest, paths := fileManifest(w, portal, key, dialog, rows)
+	// Track only discussion and restored files included in this encoded attempt.
+	p.ContextAuthors = nil
 	texts := make([]string, len(rows))
 	for i, r := range rows {
-		texts[i] = r.render(s.Dialog, paths[r.ID])
+		if r.Role == "discussion" || r.Role == "previous_request" && paths[r.ID] != "" {
+			p.ContextAuthors = append(p.ContextAuthors, r.Author)
+		}
+		texts[i] = r.render(dialog, paths[r.ID])
 		if texts[i] == "" {
 			return nil, manifest
 		}
 	}
-	if s.active() {
+	if active {
 		texts = []string{strings.Join(texts, "\n\n")}
 	}
 	msgs := make([]api.TextMessage, len(texts))

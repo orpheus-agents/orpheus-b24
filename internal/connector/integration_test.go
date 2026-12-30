@@ -32,6 +32,10 @@ type fakeBot struct {
 	sendErr error
 }
 
+func (c *Connector) ingest(ctx context.Context, offset int64, p bitrix24.Page) error {
+	return c.savePage(ctx, offset, p, time.Now())
+}
+
 func (b *fakeBot) Validate(context.Context) error { return nil }
 func (b *fakeBot) Fetch(_ context.Context, offset int64, _ int) (bitrix24.Page, error) {
 	if offset == 0 {
@@ -89,9 +93,9 @@ func testMessages(t *testing.T) *localize.Catalog {
 func TestTextOnlyWorkflow(t *testing.T) {
 	const portal = "test.invalid"
 	w := loadRoutes(t, "files:\n  service: bitrix24\n", "").Chat("chat7")
-	s := state{Dialog: "chat7", Workflow: w.ID, Queue: []request{{Input: bitrix24.Input{ID: 1, Author: 1, Text: "hello"}}}}
+	s := state{Dialog: "chat7", Workflow: w.ID, Queue: []request{single(queuedMessage{Input: bitrix24.Input{ID: 1, Author: 1, Text: "hello"}})}}
 	for _, step := range []string{"session", "run"} {
-		p, notice := s.prepare(w, portal, testMessages(t))
+		p, notice, _ := s.prepare(w, portal, testMessages(t), false)
 		if notice != "" || p == nil {
 			t.Fatalf("%s: text rejected: %s", step, notice)
 		}
@@ -105,8 +109,8 @@ func TestTextOnlyWorkflow(t *testing.T) {
 		}
 		s.Session, s.Version = uuid.New(), p.Version
 	}
-	s.Queue[0].Input.Files = []int64{123}
-	if p, notice := s.prepare(w, portal, testMessages(t)); p != nil || !strings.Contains(notice, "Вложения отключены") {
+	s.Queue[0].Messages[0].Input.Files = []int64{123}
+	if p, notice, _ := s.prepare(w, portal, testMessages(t), false); p != nil || !strings.Contains(notice, "Вложения отключены") {
 		t.Fatal("disabled attachment service accepted a file")
 	}
 }
@@ -193,6 +197,40 @@ func must(t *testing.T, e error) {
 }
 
 const first = "support/chat7"
+
+func TestStoredQueueAcrossRestart(t *testing.T) {
+	ctx := t.Context()
+	c, _ := fixture(t, nil)
+	// The v0.2.0 queue holds one input per entry.
+	const dialog = `{"Workflow":"support","Dialog":"chat7","Queue":[
+		{"Input":{"Dialog":"chat7","ID":1,"Author":1,"Text":"one"},"Transferred":true},
+		{"Input":{"Dialog":"chat7","ID":2,"Author":2,"Text":"two"},"Transferred":false}
+	]}`
+	_, err := c.DB.Exec(ctx, "INSERT INTO b24_dialogs (source, id, state) VALUES ($1, $2, $3)", c.source, first, dialog)
+	must(t, err)
+	must(t, c.recover(ctx))
+	must(t, c.update(ctx, first, func(x *change) error {
+		q := x.s.Queue
+		if len(q) != 2 || !q[0].Transferred || q[0].Messages[0].Input.Text != "one" || q[1].Messages[0].Input.Text != "two" {
+			t.Fatal("lost queued input on upgrade")
+		}
+		q[0].Messages = append(q[0].Messages, q[1].Messages...)
+		x.s.Queue = q[:1]
+		return nil
+	}))
+	must(t, c.recover(ctx))
+	must(t, c.sampleQueue(ctx))
+	expectSample(t, samples(t, c), "pending_inputs", "2")
+	must(t, c.step(ctx, first))
+	must(t, c.update(ctx, first, func(x *change) error {
+		p := x.s.Pending
+		if p == nil || !p.Request.Transferred || len(p.Request.Messages) != 2 ||
+			p.Request.Messages[0].Input.ID != 1 || p.Request.Messages[1].Input.ID != 2 || len(x.s.Queue) != 0 {
+			t.Fatal("lost or split the transferred batch")
+		}
+		return nil
+	}))
+}
 
 func TestRestartAndDelivery(t *testing.T) {
 	sid, rid, mid := uuid.New(), uuid.New(), uuid.New()
@@ -1199,7 +1237,7 @@ func TestQuotesSurviveSessionRollover(t *testing.T) {
 	must(t, c.recover(ctx))
 	must(t, c.step(ctx, first))
 	must(t, c.update(ctx, first, func(x *change) error {
-		if len(x.s.History) != 0 || x.s.Pending == nil || x.s.Pending.Request.Input.ID != 5 || strings.Contains(string(x.s.Pending.Op.Body), "Quoted message") {
+		if len(x.s.History) != 0 || x.s.Pending == nil || x.s.Pending.Request.Messages[0].Input.ID != 5 || strings.Contains(string(x.s.Pending.Op.Body), "Quoted message") {
 			t.Fatal("quoted context survived /new")
 		}
 		return nil

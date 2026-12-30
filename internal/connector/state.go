@@ -17,12 +17,16 @@ import (
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
+type queuedMessage struct {
+	Received int64
+	Context  []record `json:",omitempty"`
+	Input    bitrix24.Input
+}
+
+// A request owns a nonempty, ordered batch. Retry policy applies to the whole batch.
 type request struct {
-	WaitForEnd  bool `json:",omitempty"`
-	Received    int64
-	Context     []record  `json:",omitempty"`
-	More        []request `json:",omitempty"`
-	Input       bitrix24.Input
+	Messages    []queuedMessage
+	WaitForEnd  bool
 	Transferred bool
 }
 
@@ -77,14 +81,16 @@ func (s *state) answerText(final *api.Message) string {
 }
 
 type submission struct {
-	Import    *sandbox.Manifest `json:",omitempty"`
-	Op        orpheus.Operation
-	Request   request
-	Version   string
-	Target    config.Target
-	MaxTokens int64
-	Attempts  int
-	Unsent    bool // Only true until the first dispatch transaction commits.
+	ContextTokens  int
+	ContextAuthors []int64           `json:",omitempty"`
+	Import         *sandbox.Manifest `json:",omitempty"`
+	Op             orpheus.Operation
+	Request        request
+	Version        string
+	Target         config.Target
+	MaxTokens      int64
+	Attempts       int
+	Unsent         bool // Only true until the first dispatch transaction commits.
 }
 
 type follow struct {
@@ -184,16 +190,15 @@ func (s *state) remember(rec record) {
 	}
 	s.History = slices.Insert(s.History, i, rec)
 	s.History = fitContext(s.History, s.budget)
-
 }
 
 func (s *state) key() string { return s.Workflow + "/" + s.Dialog }
 
 // Keep the original key for stream and history receipts, never for a new POST.
-func (s *state) trackReceipt(p *submission) {
+func (s *state) trackReceipt(p *submission, messageID uuid.UUID) {
 	op := p.Op
 	op.Body = nil
-	s.Follow = append(s.Follow, follow{Op: op, Request: p.Request, ReceiptOnly: true})
+	s.Follow = append(s.Follow, follow{MessageID: messageID, Op: op, Request: p.Request, Version: p.Version})
 }
 
 func (s *state) stop(reset bool) {
@@ -213,7 +218,7 @@ func (s *state) stop(reset bool) {
 		// Keep receipts for history only. A stopped clarification must
 		// never become a new task, even if its POST is still in flight.
 		if p := s.Pending; p != nil && !p.Unsent && p.Op.RunID != uuid.Nil {
-			s.trackReceipt(p)
+			s.trackReceipt(p, uuid.Nil)
 		}
 		for i := range s.Follow {
 			s.Follow[i].Withdrawn = true
@@ -245,28 +250,25 @@ func (s *state) reusable(w *config.Workflow) bool {
 	return s.Session != uuid.Nil && s.Version == w.Version && s.Tokens < w.MaxTokens
 }
 
-// A nonempty notice rejects the input. A nil submission without a notice waits.
-func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalog) (*submission, string) {
-	return s.plan(w, portal, lang, false)
-}
-func (s *state) plan(w *config.Workflow, portal string, lang *localize.Catalog, canImport bool) (*submission, string) {
-	req := s.batch(w)
-	m := req.Input
+// Return the number of queue entries consumed, including rejected inputs.
+// A batch requeued after a transfer already occupies a single entry.
+func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalog, canImport bool) (*submission, string, int) {
+	req, take := s.batch(w)
 	count := req.fileCount()
 	if count > 0 && w.BeforeRun == "" {
-		return nil, lang.Text("files_disabled")
+		return nil, lang.Text("files_disabled"), take
 	}
 	if count > w.Files.MaxCount {
-		return nil, lang.Format("files_limit", localize.Data{Limit: int64(w.Files.MaxCount)})
+		return nil, lang.Format("files_limit", localize.Data{Limit: int64(w.Files.MaxCount)}), take
 	}
-	target, problem := s.selectTarget(w, m.Text)
+	target, problem := s.selectTarget(w, req.Messages[0].Input.Text)
 	if problem != "" {
-		return nil, lang.Text(problem)
+		return nil, lang.Text(problem), 1
 	}
 	reusable := s.reusable(w)
 	if s.active() {
 		if !reusable || s.Status != api.RunStatusRunning || s.Stopped || count > 0 && (!canImport || req.WaitForEnd) {
-			return nil, ""
+			return nil, "", 0
 		}
 	} else if !reusable {
 		s.dropSession()
@@ -276,20 +278,44 @@ func (s *state) plan(w *config.Workflow, portal string, lang *localize.Catalog, 
 		Namespace:   "bitrix24/" + w.ID,
 		ExternalKey: fmt.Sprintf("%s/%d/%s/%d", portal, w.Bot.ID, s.key(), s.Generation),
 	}
-	key := op.Key.String()
-	messages, manifest := s.messages(w, portal, key, req)
-	if len(messages) == 0 {
-		return nil, lang.Text("too_large")
+	p := &submission{Unsent: true, Op: op, Request: req, Version: w.Version, Target: target, MaxTokens: w.MaxTokens, ContextTokens: w.ContextTokens}
+	rows := s.inputRows(w, req)
+	for len(rows) > 0 {
+		messages, manifest := p.renderMessages(w, portal, op.Key.String(), s.Dialog, rows, s.active())
+		if len(messages) == 0 {
+			break
+		}
+		if problem := p.encode(w, messages, manifest); problem != "" {
+			return nil, lang.Text(problem), take
+		}
+		if len(p.Op.Body) <= 1<<20 {
+			return p, "", take
+		}
+		// JSON escaping can exceed the estimate. Retry with only the requests.
+		reduced := slices.DeleteFunc(rows, func(r record) bool { return r.Role != "request" })
+		if len(reduced) == len(rows) {
+			break
+		}
+		rows = reduced
 	}
+	return nil, lang.Text("too_large"), take
+}
+
+func (p *submission) encode(w *config.Workflow, messages []api.TextMessage, manifest sandbox.Manifest) string {
+	op := &p.Op
+	key := op.Key.String()
 	var body any
-	if s.active() {
+	if op.RunID != uuid.Nil {
 		body = api.SendMessage{Messages: messages}
+		if len(manifest.Files) > 0 {
+			p.Import = &manifest
+		}
 	} else {
 		var env *map[string]string
 		if w.BeforeRun != "" {
 			data, err := json.Marshal(manifest)
 			if err != nil {
-				return nil, lang.Text("files_failed")
+				return "files_failed"
 			}
 			env = &map[string]string{"B24_INPUT_MANIFEST": string(data)}
 		}
@@ -297,29 +323,22 @@ func (s *state) plan(w *config.Workflow, portal string, lang *localize.Catalog, 
 		if len(manifest.Files) > 0 {
 			services = &[]string{w.Files.Service}
 		}
-		if s.Session != uuid.Nil {
+		if op.SessionID != uuid.Nil {
 			body = api.CreateRun{Messages: messages, InputFingerprint: &key, Env: env, Services: services}
 		} else {
 			body = api.CreateSession{
 				Namespace: &op.Namespace, ExternalKey: &op.ExternalKey, AllowMultipleRuns: new(true),
 				InputFingerprint: &key, Messages: messages, Env: env, Services: services,
-				Configuration: sessionConfig(w, target),
+				Configuration: sessionConfig(w, p.Target),
 			}
 		}
 	}
 	data, err := json.Marshal(body)
 	if err != nil {
-		return nil, lang.Text("request_failed")
-	}
-	if len(data) > 1<<20 {
-		return nil, lang.Text("too_large")
+		return "request_failed"
 	}
 	op.Body = data
-	p := &submission{Unsent: true, Op: op, Request: req, Version: w.Version, Target: target, MaxTokens: w.MaxTokens}
-	if s.active() && count > 0 {
-		p.Import = &manifest
-	}
-	return p, ""
+	return ""
 }
 
 func sessionConfig(w *config.Workflow, target config.Target) api.ConfigurationInput {
@@ -353,9 +372,7 @@ func requestText(m bitrix24.Input) string {
 func (s *state) accept(p *submission, a api.Accepted) {
 	s.Pending = nil
 	if p.Op.RunID != uuid.Nil {
-		op := p.Op
-		op.Body = nil
-		s.Follow = append(s.Follow, follow{MessageID: a.MessageID, Request: p.Request, Op: op, Version: p.Version})
+		s.trackReceipt(p, a.MessageID)
 		return
 	}
 	s.Session = a.SessionID
@@ -370,7 +387,7 @@ func (s *state) accept(p *submission, a api.Accepted) {
 	s.RunTokens = 0
 	s.LastProgress = uuid.Nil
 	s.Answers = nil
-	s.Anchor = p.Request.Input.ID
+	s.Anchor = p.Request.Messages[0].Input.ID
 	s.rememberRequest(p.Request)
 }
 

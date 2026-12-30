@@ -47,8 +47,8 @@ No scrape queries the database or the portal.
 |---|---|
 | `last_poll_timestamp_seconds` | Last successful poll and commit, including empty pages. Failures leave it unchanged. |
 | `queue_sample_timestamp_seconds` | Time of the last successful queue query. Check it before relying on queue gauges. |
-| `pending_inputs` | Messages waiting for preparation. Excludes prepared requests and accepted clarifications. |
-| `oldest_input_age_seconds` | Seconds since receipt of the oldest queued request at sampling time. Zero when no timestamp is available. |
+| `pending_inputs` | Individual messages waiting for preparation, including each message in a deferred batch. Excludes discussion, prepared requests and accepted clarifications. |
+| `oldest_input_age_seconds` | Seconds since receipt of the oldest queued message, including messages inside deferred batches. Zero when no timestamp is available. |
 | `active_runs` | Dialogs with a run ID. This can include a run awaiting cancellation. |
 | `pending_cancellations` | Dialogs awaiting cancellation or reconciliation. |
 | `pending_deliveries` | Queued reply parts, including scheduled retries. |

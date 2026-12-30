@@ -108,7 +108,7 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 	}
 	// Retry only the database receipt. A slow poll may hold this row for
 	// up to pageWriteTimeout. A retry must never send a second command.
-	for {
+	for attempt := 0; ; attempt++ {
 		ack, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		err = c.update(ack, p.Dialog, func(x *change) error {
 			current, err := x.tx.CurrentDelivery(ack, p.Seq)
@@ -140,7 +140,7 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 		if err == nil {
 			break
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || attempt >= 6 {
 			return false, err
 		}
 		slog.Warn("retrying delivery receipt", "seq", p.Seq)

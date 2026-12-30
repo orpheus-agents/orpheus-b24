@@ -33,6 +33,7 @@ type Connector struct {
 	Download      sandbox.Download
 	imports       sync.Map // operation UUID to context.CancelFunc
 	ready         atomic.Bool
+	polledThrough atomic.Int64 // Inclusive event time covered by committed pages, in Unix nanoseconds.
 	metrics       *metrics
 	DB            *pgxpool.Pool
 	Core          *orpheus.Client
@@ -88,6 +89,35 @@ type change struct {
 	c   *Connector
 	s   state
 	due *time.Time
+}
+
+// Keep the dialog JSON layout independent of how the queue groups messages.
+// Single inputs have no More field. QueueStats reads the same layout.
+type storedRequest struct {
+	queuedMessage
+	More        []queuedMessage `json:",omitempty"`
+	WaitForEnd  bool            `json:",omitempty"`
+	Transferred bool
+}
+
+func (r request) MarshalJSON() ([]byte, error) {
+	if len(r.Messages) == 0 {
+		return nil, errors.New("empty request")
+	}
+	return json.Marshal(storedRequest{
+		queuedMessage: r.Messages[0], More: r.Messages[1:],
+		WaitForEnd: r.WaitForEnd, Transferred: r.Transferred,
+	})
+}
+
+func (r *request) UnmarshalJSON(data []byte) error {
+	var stored storedRequest
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return err
+	}
+	r.Messages = append([]queuedMessage{stored.queuedMessage}, stored.More...)
+	r.WaitForEnd, r.Transferred = stored.WaitForEnd, stored.Transferred
+	return nil
 }
 
 func (c *Connector) load(ctx context.Context, tx *dialogTx, id string) (*change, error) {
@@ -217,12 +247,13 @@ func (c *Connector) poll(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	fetchStart := time.Now()
 	p, err := c.Bot.Fetch(ctx, offset, c.pageLimit)
 	if err != nil {
 		return false, err
 	}
 	started := time.Now()
-	if err := c.ingest(ctx, offset, p); err != nil {
+	if err := c.savePage(ctx, offset, p, fetchStart); err != nil {
 		// Fetch may already have reduced the page after an API timeout.
 		smaller := min(c.pageLimit, len(p.Events)) / 2
 		if smaller > 0 && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
@@ -243,13 +274,14 @@ func (c *Connector) poll(ctx context.Context) (bool, error) {
 
 // The next fetch acknowledges every event below the saved offset.
 // Commit the whole page, including command effects, before that can happen.
-func (c *Connector) ingest(ctx context.Context, offset int64, p bitrix24.Page) error {
+func (c *Connector) savePage(ctx context.Context, offset int64, p bitrix24.Page, fetchStart time.Time) error {
 	if err := p.Validate(offset); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, pageWriteTimeout)
 	defer cancel()
-	return c.transaction(ctx, func(tx *dialogTx) error {
+	var through int64
+	err := c.transaction(ctx, func(tx *dialogTx) error {
 		current, err := tx.LockPollOffset(ctx, c.source)
 		if err != nil {
 			return err
@@ -264,6 +296,11 @@ func (c *Connector) ingest(ctx context.Context, offset int64, p bitrix24.Page) e
 			}
 			seen[e.EventID] = true
 			m, ok := e.Decode(c.BotID)
+			if at, err := time.Parse(time.RFC3339, e.Date); err == nil {
+				through = at.UnixNano()
+			} else if ok && e.Type == bitrix24.Add && m.Sent > 0 {
+				through = time.UnixMilli(m.Sent).UnixNano()
+			}
 			if !ok {
 				continue
 			}
@@ -271,8 +308,19 @@ func (c *Connector) ingest(ctx context.Context, offset int64, p bitrix24.Page) e
 				return err
 			}
 		}
+		// Only the last page proves we have caught up to the poll time.
+		// With more pages, an undated page cannot advance the cutoff.
+		if !p.HasMore {
+			through = fetchStart.UnixNano()
+		} else if through > 0 {
+			through = min(through-1, fetchStart.UnixNano())
+		}
 		return tx.CommitPoll(ctx, db.CommitPollParams{Source: c.source, NextOffset: p.NextOffset})
 	})
+	if err == nil && through > c.polledThrough.Load() {
+		c.polledThrough.Store(through)
+	}
+	return err
 }
 
 func (c *Connector) receive(ctx context.Context, tx *dialogTx, m bitrix24.Input) error {
@@ -357,23 +405,18 @@ func (c *Connector) recover(ctx context.Context) error {
 				}
 				// Queued requests retain the sender, even in a shared chat.
 				revoked := func(m bitrix24.Input) bool { return c.Routes.Resolve(m.Dialog, m.Author) != w }
-				s.Queue = slices.DeleteFunc(s.Queue, func(r request) bool { return r.any(revoked) })
-				s.Follow = slices.DeleteFunc(s.Follow, func(f follow) bool { return f.Request.any(revoked) })
-				// Acknowledgement permits a receipt lookup, never transfer to a different workflow revision.
-				for i := range s.Follow {
-					if s.Follow[i].Version != w.Version {
-						s.Follow[i].ReceiptOnly = true
-					}
+				excluded := func(h record) bool {
+					return h.Role == "discussion" && (!w.GroupContext || revoked(bitrix24.Input{Dialog: s.Dialog, Author: h.Author}))
 				}
 				if p := s.Pending; p != nil {
-					contextRevoked := p.Request.hasContext(func(h record) bool {
-						return !w.GroupContext || revoked(bitrix24.Input{Dialog: s.Dialog, Author: h.Author})
+					contextRevoked := slices.ContainsFunc(p.ContextAuthors, func(id int64) bool {
+						return !w.AllowsAuthor(s.Dialog, id)
 					})
-					if err := x.recoverPending(p, w.Version, p.Request.any(revoked) || contextRevoked); err != nil {
+					if err := x.recoverPending(p, w, revoked, contextRevoked); err != nil {
 						return err
 					}
 				}
-				s.recheckContext(w, revoked)
+				s.recheckAccess(w, revoked, excluded)
 				if s.hasWork() || len(s.Follow) > 0 {
 					x.wakeForWork()
 				}
@@ -385,30 +428,31 @@ func (c *Connector) recover(ctx context.Context) error {
 	}
 }
 
-func (x *change) recoverPending(p *submission, version string, revoked bool) error {
-	if !revoked && p.Version == version {
+func (x *change) recoverPending(p *submission, w *config.Workflow, revoked func(bitrix24.Input) bool, contextRevoked bool) error {
+	accessChanged := contextRevoked || p.Request.any(revoked)
+	// A dispatched operation must keep its original body and idempotency key.
+	rebuild := p.Unsent && w.ContextTokens < p.ContextTokens
+	if !accessChanged && p.Version == w.Version && !rebuild {
 		return nil
 	}
 	s := &x.s
 	s.Pending = nil
 	switch {
 	case p.Unsent:
-		for _, item := range slices.Backward(p.Request.items()) {
-			if x.c.Routes.Resolve(item.Input.Dialog, item.Input.Author) == x.c.Routes.Chat(s.Dialog) {
-				s.Queue = slices.Insert(s.Queue, 0, item)
-			}
-		}
+		s.prepend(p.Request)
 	case p.Op.RunID != uuid.Nil:
-		if !revoked {
-			s.trackReceipt(p)
-		}
+		// Check the original receipt before deciding whether to transfer.
+		s.trackReceipt(p, uuid.Nil)
 	default:
 		// An unconfirmed run creation may already have succeeded.
 		cancel := p.Op
 		cancel.Body = nil
 		s.Cancel = &cancel
-		if !revoked {
+		if !accessChanged {
 			return x.emit("notice", x.c.messages.Text("settings"), 0)
+		}
+		if p.Request.any(func(m bitrix24.Input) bool { return !revoked(m) }) {
+			return x.emit("notice", x.c.messages.Text("access_changed"), 0)
 		}
 	}
 	return nil

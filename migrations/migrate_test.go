@@ -75,6 +75,9 @@ func TestUpPreservesVersionedQueue(t *testing.T) {
 	if err := Run(ctx, db, "up"); err != nil {
 		t.Fatal(err)
 	}
+	if err := Run(ctx, db, "down"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.Exec(ctx, `INSERT INTO b24_sources(source,next_offset) VALUES ('bot',19);
  INSERT INTO b24_dialogs(source,id,state) VALUES ('bot','chat','{"Turn":2}');
  INSERT INTO b24_outbox(source,dialog,generation,kind,body,reply_id,command_id)

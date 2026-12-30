@@ -51,6 +51,14 @@ func TestBotAndSending(t *testing.T) {
 	if e := cl.Validate(ctx); e != nil {
 		t.Fatal(e)
 	}
+	reply = `{"result":{"bot":{"id":42,"type":"supervisor","eventMode":"fetch"}}}`
+	if cl.Validate(ctx) == nil {
+		t.Fatal("unconfigured supervisor")
+	}
+	cl.BotType = "supervisor"
+	if err := cl.Validate(ctx); err != nil {
+		t.Fatal(err)
+	}
 	reply = `{"result":{"id":55}}`
 	msg := Outgoing{DialogID: "chat1", ReplyID: 7, Text: "text", TemplateID: template}
 	if id, err := cl.SendReserved(ctx, msg); err != nil || id != 55 {

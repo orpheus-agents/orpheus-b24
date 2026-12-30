@@ -85,17 +85,21 @@ func (r *Routes) Chat(dialog string) *Workflow { return r.byAddress[dialog] }
 
 func (r *Routes) Resolve(dialog string, author int64) *Workflow {
 	w := r.Chat(dialog)
-	if w == nil || author <= 0 || author == r.Bot.ID {
+	if w == nil || !w.AllowsAuthor(dialog, author) {
 		return nil
 	}
-	if strings.HasPrefix(dialog, "chat") {
-		if len(w.Users) == 0 || slices.Contains(w.Users, author) {
-			return w
-		}
-	} else if dialog == strconv.FormatInt(author, 10) {
-		return w
+	return w
+}
+
+// AllowsAuthor checks a sender in a dialog already routed to this workflow.
+func (w *Workflow) AllowsAuthor(dialog string, author int64) bool {
+	if author <= 0 || author == w.Bot.ID {
+		return false
 	}
-	return nil
+	if strings.HasPrefix(dialog, "chat") {
+		return len(w.Users) == 0 || slices.Contains(w.Users, author)
+	}
+	return dialog == strconv.FormatInt(author, 10)
 }
 
 var code = regexp.MustCompile("^[a-z][a-z0-9_-]{0,63}$")

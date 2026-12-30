@@ -246,14 +246,14 @@ func TestReloadRevisionBeforeAndAfterDispatch(t *testing.T) {
 			}
 			must(t, c.update(ctx, first, func(x *change) error {
 				s := x.s
-				if len(s.Queue) != 1 || s.Queue[0].Input.ID != 2 {
+				if len(s.Queue) != 1 || s.Queue[0].Messages[0].Input.ID != 2 {
 					t.Fatal("lost order")
 				}
 				if started {
 					if s.Cancel == nil || s.Pending != nil {
 						t.Fatal("unknown acceptance replayed")
 					}
-				} else if s.Pending == nil || !s.Pending.Unsent || s.Pending.Request.Input.ID != 1 || s.Pending.Version != w.Version || s.Cancel != nil {
+				} else if s.Pending == nil || !s.Pending.Unsent || s.Pending.Request.Messages[0].Input.ID != 1 || s.Pending.Version != w.Version || s.Cancel != nil {
 					t.Fatal("unsent request not replanned")
 				}
 				return nil
@@ -424,9 +424,9 @@ func TestStopWithdrawsPendingClarificationAfterCompletion(t *testing.T) {
 			must(t, c.step(ctx, first))
 			must(t, c.update(ctx, first, func(x *change) error {
 				p := x.s.Pending
-				if p == nil || p.Request.Input.ID != 4 || len(p.Op.Body) == 0 || len(x.s.Follow) != 0 || len(x.s.Queue) != 0 || x.s.Cancel != nil || x.s.Session != sid {
+				if p == nil || p.Request.Messages[0].Input.ID != 4 || len(p.Op.Body) == 0 || len(x.s.Follow) != 0 || len(x.s.Queue) != 0 || x.s.Cancel != nil || x.s.Session != sid {
 					if p != nil {
-						t.Logf("next pending ID %d, body size %d", p.Request.Input.ID, len(p.Op.Body))
+						t.Logf("next pending ID %d, body size %d", p.Request.Messages[0].Input.ID, len(p.Op.Body))
 					}
 					t.Fatal("withdrawn clarification blocked or reentered the queue")
 				}
@@ -585,4 +585,47 @@ func TestStaleProgressCannotBlockNextRun(t *testing.T) {
 	}
 	expectSample(t, samples(t, c), "delivery_discarded_total", "1")
 	expectSample(t, samples(t, c), "delivery_retries_total", "0")
+}
+
+func TestReloadSmallerContextBudget(t *testing.T) {
+	for _, sent := range []bool{false, true} {
+		t.Run(fmt.Sprint(sent), func(t *testing.T) {
+			ctx := t.Context()
+			c, _ := fixture(t, nil)
+			c.Routes = loadRoutes(t, "bitrix24:", supervisorSettings, "files:", "group_context: true\nfiles:")
+			must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{
+				groupPost(1, 2, "B", strings.Repeat("x", 160)), event(2, 1, "keep"),
+			}}))
+			must(t, c.step(ctx, first))
+			var original submission
+			must(t, c.update(ctx, first, func(x *change) error {
+				p := x.s.Pending
+				if p == nil || !strings.Contains(string(p.Op.Body), "role: discussion") {
+					t.Fatal("expected discussion in original request")
+				}
+				p.Unsent = !sent
+				original = *p
+				return nil
+			}))
+			c.Routes = loadRoutes(t, "bitrix24:", supervisorSettings, "files:", "group_context: true\ninitial_context_token_budget: 64\nfiles:")
+			must(t, c.recover(ctx))
+			if !sent {
+				must(t, c.step(ctx, first))
+			}
+			must(t, c.update(ctx, first, func(x *change) error {
+				p := x.s.Pending
+				if p == nil || x.s.Cancel != nil || len(x.s.Queue) != 0 || !strings.Contains(string(p.Op.Body), "keep") {
+					t.Fatal("lost the original request")
+				}
+				if sent {
+					if p.Op.Key != original.Op.Key || string(p.Op.Body) != string(original.Op.Body) {
+						t.Fatal("changed an in-flight request")
+					}
+				} else if !p.Unsent || strings.Contains(string(p.Op.Body), "role: discussion") || len(p.ContextAuthors) != 0 {
+					t.Fatal("kept the old budget or contributor")
+				}
+				return nil
+			}))
+		})
+	}
 }

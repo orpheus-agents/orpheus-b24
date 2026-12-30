@@ -61,7 +61,7 @@ func TestQueuedFileAndRevokedAccess(t *testing.T) {
 		s.Run = uuid.New()
 		s.Status = "running"
 		s.Version = w.Version
-		if p, notice := s.prepare(w, c.Portal, c.messages); notice != "" || p != nil {
+		if p, notice, _ := s.prepare(w, c.Portal, c.messages, false); notice != "" || p != nil {
 			return errors.New("file was submitted mid-run")
 		}
 		return x.complete(api.Run{ID: s.Run, SessionID: s.Session, Status: "completed", FinalMessage: &api.Message{Text: "hidden"}})
@@ -114,7 +114,7 @@ func TestRemovingQueuedFileUnblocksText(t *testing.T) {
 	removed.Data = json.RawMessage(strings.Replace(string(removed.Data), "{", `{"messageId":2,`, 1))
 	must(t, c.ingest(ctx, 4, bitrix24.Page{NextOffset: 5, Events: []bitrix24.Event{removed}}))
 	must(t, c.update(ctx, first, func(x *change) error {
-		if x.due == nil || len(x.s.Queue) != 1 || x.s.Queue[0].Input.ID != 3 {
+		if x.due == nil || len(x.s.Queue) != 1 || x.s.Queue[0].Messages[0].Input.ID != 3 {
 			t.Fatal("text still blocked after removing file")
 		}
 		return nil
@@ -156,11 +156,11 @@ func TestV2ChangesBeforeDispatch(t *testing.T) {
 			must(t, c.ingest(ctx, 4, bitrix24.Page{NextOffset: 5, Events: []bitrix24.Event{changeEvent}}))
 			must(t, c.recover(ctx))
 			must(t, c.update(ctx, first, func(x *change) error {
-				if x.s.Pending != nil || len(x.s.Queue) == 0 || x.s.Queue[len(x.s.Queue)-1].Input.ID != 2 || x.due == nil {
+				if x.s.Pending != nil || len(x.s.Queue) == 0 || x.s.Queue[len(x.s.Queue)-1].Messages[0].Input.ID != 2 || x.due == nil {
 					t.Fatal("stale submission or lost next request")
 				}
-				p, notice := x.s.prepare(c.Routes.Chat("chat7"), c.Portal, c.messages)
-				if notice != "" || p == nil || !strings.Contains(string(p.Op.Body), want) || len(p.Request.Input.Files) != 0 {
+				p, notice, _ := x.s.prepare(c.Routes.Chat("chat7"), c.Portal, c.messages, false)
+				if notice != "" || p == nil || !strings.Contains(string(p.Op.Body), want) || len(p.Request.Messages[0].Input.Files) != 0 {
 					t.Fatal("wrong message or stale file after restart")
 				}
 				return nil
@@ -198,9 +198,9 @@ func TestQueuedFileWithdrawnBeforeRestart(t *testing.T) {
 
 func TestTooManyFiles(t *testing.T) {
 	w := loadRoutes(t).Chat("chat7")
-	item := request{Input: bitrix24.Input{Files: []int64{1, 2, 3, 4, 5, 6}}}
-	s := state{Queue: []request{item}}
-	if p, msg := s.prepare(w, "test.invalid", testMessages(t)); p != nil || !strings.Contains(msg, "5") {
+	item := queuedMessage{Input: bitrix24.Input{Files: []int64{1, 2, 3, 4, 5, 6}}}
+	s := state{Queue: []request{single(item)}}
+	if p, msg, _ := s.prepare(w, "test.invalid", testMessages(t), false); p != nil || !strings.Contains(msg, "5") {
 		t.Fatal("file count not enforced", msg)
 	}
 }
@@ -215,9 +215,9 @@ func TestImportUnavailablePreservesBatchAndQueue(t *testing.T) {
 	must(t, c.update(ctx, first, func(x *change) error {
 		w := c.Routes.Chat("chat7")
 		w.BatchWindow = time.Second
-		x.s.Queue[2].Received += 3000
-		pending, notice := x.s.plan(w, c.Portal, c.messages, true)
-		if pending == nil || notice != "" || pending.Import == nil || len(pending.Request.More) != 1 {
+		x.s.Queue[2].Messages[0].Received += 3000
+		pending, notice, _ := x.s.prepare(w, c.Portal, c.messages, true)
+		if pending == nil || notice != "" || pending.Import == nil || len(pending.Request.Messages) != 2 {
 			t.Fatal("missing import")
 		}
 		x.s.Pending = pending
@@ -226,9 +226,17 @@ func TestImportUnavailablePreservesBatchAndQueue(t *testing.T) {
 		return nil
 	}))
 	must(t, c.importFiles(ctx, first, p, time.Second))
+	edit := event(3, 2, "revised")
+	edit.EventID, edit.Type = 5, bitrix24.Edit
+	must(t, c.ingest(ctx, 5, bitrix24.Page{NextOffset: 6, Events: []bitrix24.Event{edit}}))
 	must(t, c.recover(ctx))
+	must(t, c.sampleQueue(ctx))
+	snapshot := samples(t, c)
+	expectSample(t, snapshot, "pending_inputs", "3")
+	expectSample(t, snapshot, "active_runs", "1")
 	must(t, c.update(ctx, first, func(x *change) error {
-		if !x.s.Queue[0].WaitForEnd || !x.s.Queue[0].contains(3, 2) {
+		batch := x.s.Queue[0]
+		if !batch.WaitForEnd || len(batch.Messages) != 2 || !batch.contains(3, 2) {
 			t.Fatal("lost batch")
 		}
 		x.s.Status = api.RunStatusCompleted
@@ -237,9 +245,72 @@ func TestImportUnavailablePreservesBatchAndQueue(t *testing.T) {
 	}))
 	must(t, c.step(ctx, first))
 	must(t, c.update(ctx, first, func(x *change) error {
-		if x.s.Pending == nil || x.s.Pending.Import != nil || len(x.s.Queue) != 1 || x.s.Queue[0].Input.ID != 4 {
-			t.Fatal("skipped later request")
+		p := x.s.Pending
+		if p == nil || p.Import != nil || len(x.s.Queue) != 1 || x.s.Queue[0].Messages[0].Input.ID != 4 {
+			t.Fatal("edited batch changed queue order")
+		}
+		var run api.CreateRun
+		must(t, json.Unmarshal(p.Op.Body, &run))
+		if len(run.Messages) != 2 || !strings.Contains(run.Messages[0].Text, "file_manifest:") || !strings.HasSuffix(run.Messages[1].Text, "revised") {
+			t.Fatal("file and edited clarification did not enter the same run")
 		}
 		return nil
 	}))
+}
+
+func TestRevokedHistoricalFile(t *testing.T) {
+	for _, stage := range []string{"queued", "prepared", "uncertain", "not-restored"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := t.Context()
+			c, _ := fixture(t, nil)
+			must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 4, Events: []bitrix24.Event{event(3, 1, "again")}}))
+			must(t, c.update(ctx, first, func(x *change) error {
+				x.s.History = []record{
+					{Role: "previous_request", ID: 1, Author: 2, Text: "earlier", Files: []int64{123}},
+					{Role: "previous_request", ID: 2, Author: 1, Text: "allowed", Files: []int64{456}},
+				}
+				return nil
+			}))
+			if stage == "not-restored" {
+				c.Routes.ByID["support"].Files.MaxCount = 1
+			}
+			var original uuid.UUID
+			if stage != "queued" {
+				must(t, c.step(ctx, first))
+				must(t, c.update(ctx, first, func(x *change) error {
+					p := x.s.Pending
+					original = p.Op.Key
+					p.Unsent = stage == "prepared"
+					return nil
+				}))
+			}
+			c.Routes = loadRoutes(t, "allowed_user_ids: [1,2]", "allowed_user_ids: [1]")
+			if stage == "not-restored" {
+				c.Routes.ByID["support"].Files.MaxCount = 1
+			}
+			must(t, c.recover(ctx))
+			if stage == "queued" || stage == "prepared" {
+				must(t, c.step(ctx, first))
+			}
+			must(t, c.update(ctx, first, func(x *change) error {
+				p := x.s.Pending
+				if stage == "uncertain" {
+					if x.s.Cancel == nil || x.s.Cancel.Key != original || p != nil {
+						t.Fatal("replayed a request containing a revoked file")
+					}
+					return nil
+				}
+				if p == nil || stage == "not-restored" && p.Op.Key != original {
+					t.Fatal("lost an authorized request")
+				}
+				var req api.CreateSession
+				must(t, json.Unmarshal(p.Op.Body, &req))
+				files := (*req.Env)["B24_INPUT_MANIFEST"]
+				if strings.Contains(files, `"file_id":123`) || !strings.Contains(files, `"file_id":456`) {
+					t.Fatal("restored the wrong attachments", files)
+				}
+				return nil
+			}))
+		})
+	}
 }

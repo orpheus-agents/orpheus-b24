@@ -28,6 +28,7 @@ func knownCommand(name string) bool {
 type Event struct {
 	EventID int64
 	Type    string
+	Date    string
 	Data    json.RawMessage
 }
 

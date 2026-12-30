@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -220,10 +219,7 @@ func (c *Connector) observe(ctx context.Context, sub subscription) error {
 		}
 		// Once dispatch starts, submit owns the outcome. Keep its original
 		// key and body until the POST succeeds or is definitively rejected.
-		if p := s.Pending; p != nil && p.Unsent {
-			s.Queue = slices.Insert(s.Queue, 0, p.Request)
-			s.Pending = nil
-		}
+		x.requeueUnsent()
 		s.clearCancel()
 		s.Run = uuid.Nil
 		s.Answers = nil
@@ -280,8 +276,24 @@ func (c *Connector) applyEvent(ctx context.Context, sub subscription, event orph
 	return err
 }
 
+// An unsent clarification still belongs to the queue when its run ends.
+// Keep a file batch together and stop its import only after commit.
+func (x *change) requeueUnsent() {
+	p := x.s.Pending
+	if p == nil || !p.Unsent {
+		return
+	}
+	if p.Import != nil {
+		x.tx.interrupt = append(x.tx.interrupt, p.Op.Key)
+		p.Request.WaitForEnd = true
+	}
+	x.s.prepend(p.Request)
+	x.s.Pending = nil
+}
+
 func (x *change) runUpdate(r api.Run) error {
 	if terminal(r.Status) {
+		x.requeueUnsent()
 		return x.complete(r)
 	}
 	// Replaying older events must not reopen a run for clarifications.

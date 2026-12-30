@@ -56,8 +56,9 @@ func (c *Connector) step(ctx context.Context, id string) error {
 			}
 			do = func() error { return c.verify(ctx, id, f) }
 		case len(s.Queue) > 0:
-			if wait := time.Until(s.Queue[0].deadline(w)); wait > 0 {
-				x.wake(wait)
+			// A second message inside the window may still be on the portal.
+			if end := s.Queue[0].deadline(w); !end.IsZero() && end.UnixNano() > c.polledThrough.Load() {
+				x.wake(max(time.Until(end), time.Second))
 				return nil
 			}
 			// A replacement session snapshots history once. Wait for the
@@ -89,14 +90,8 @@ func (c *Connector) step(ctx context.Context, id string) error {
 					return nil
 				}
 			}
-			p, notice := s.plan(w, c.Portal, c.messages, c.Box != nil)
-			if notice != "" || p != nil {
-				take := 1
-				if p != nil {
-					if len(s.Queue[0].More) == 0 {
-						take += len(p.Request.More)
-					}
-				}
+			p, notice, take := s.prepare(w, c.Portal, c.messages, c.Box != nil)
+			if take > 0 {
 				s.Queue = s.Queue[take:]
 				x.wake(0)
 				if notice != "" {
@@ -152,7 +147,7 @@ func (c *Connector) submit(ctx context.Context, id string, p submission) error {
 		}
 		s.Pending = nil
 		if s.retryAfterRejection(p.Op, e.Code) {
-			s.Queue = slices.Insert(s.Queue, 0, p.Request)
+			s.prepend(p.Request)
 			return nil
 		}
 		slog.Warn("Orpheus rejected request", "code", e.Code, "operation", p.Op.Key)
@@ -268,13 +263,16 @@ func (c *Connector) cancel(ctx context.Context, id string, op orpheus.Operation,
 		}
 		if retained {
 			if run != nil {
-				if run.Status == api.RunStatusFailed || run.Status == api.RunStatusCancelled && run.FinalMessage == nil {
+				if (run.Status == api.RunStatusFailed || run.Status == api.RunStatusCancelled) && run.FinalMessage == nil {
 					return x.complete(*run)
 				}
 				// Keep the confirmed result while the stream recovers earlier
 				// parts. Exclude hook output and unrelated run metadata.
 				s.clearCancel()
 				s.Completion = &api.Run{ID: run.ID, SessionID: run.SessionID, Status: run.Status, StopReason: run.StopReason, Usage: run.Usage}
+				if run.Error != nil {
+					s.Completion.Error = &api.Error{Code: orpheus.SafeCode(run.Error.Code)}
+				}
 				if m := run.FinalMessage; m != nil {
 					s.Completion.FinalMessage = &api.Message{ID: m.ID, Position: m.Position, Text: strings.ReplaceAll(m.Text, "\x00", "�")}
 				}
