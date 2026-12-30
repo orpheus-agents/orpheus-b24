@@ -75,6 +75,7 @@ func (e *Error) queryTimedOut() bool {
 var safeCode = regexp.MustCompile("^[A-Za-z0-9_]{1,90}$")
 var ErrUnconfirmed = errors.New("Bitrix24 response unconfirmed")
 var errPageTooLarge = errors.New("Bitrix24 event page exceeds 16 MiB")
+var errPageTimeout = errors.New("Bitrix24 event page exceeded the client deadline")
 
 // Retry a read only when the portal may recover without a configuration change.
 func Retryable(err error) bool {
@@ -136,6 +137,9 @@ func (c *Client) do(ctx context.Context, method string, args map[string]any, dst
 		if _, badCert := errors.AsType[*tls.CertificateVerificationError](err); badCert || errors.Is(err, http.ErrSchemeMismatch) {
 			return &Error{Code: "INVALID_HTTPS"}
 		}
+		if method == "Event.get" && errors.Is(err, context.DeadlineExceeded) {
+			return errPageTimeout
+		}
 		return ErrUnconfirmed
 	}
 	defer func() { _ = res.Body.Close() }()
@@ -145,8 +149,13 @@ func (c *Client) do(ctx context.Context, method string, args map[string]any, dst
 	}
 	const limit = 16 << 20
 	raw, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
-	if res.StatusCode == http.StatusOK && method == "Event.get" && len(raw) > limit {
-		return errPageTooLarge
+	if res.StatusCode == http.StatusOK && method == "Event.get" {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return errPageTimeout
+		}
+		if len(raw) > limit {
+			return errPageTooLarge
+		}
 	}
 	// A broken connection can recover. A complete login page or a
 	// malformed bot card means validation cannot succeed at this URL.
@@ -232,12 +241,16 @@ func (c *Client) Fetch(ctx context.Context, offset int64) (Page, error) {
 	for limit := 100; ; limit /= 2 {
 		var p Page
 		err := c.call(ctx, "Event.get", map[string]any{"offset": offset, "limit": limit, "withUserEvents": false}, &p)
+		if cancelled := ctx.Err(); cancelled != nil {
+			return Page{}, cancelled
+		}
 		if err == nil || limit == 1 {
 			return p, err
 		}
-		apiErr, _ := errors.AsType[*Error](err)
-		if !errors.Is(err, errPageTooLarge) && (apiErr == nil || !apiErr.queryTimedOut()) {
-			return p, err
+		if !errors.Is(err, errPageTooLarge) && !errors.Is(err, errPageTimeout) {
+			if apiErr, ok := errors.AsType[*Error](err); !ok || !apiErr.queryTimedOut() {
+				return p, err
+			}
 		}
 		// call waits for the method cooldown without blocking outgoing messages.
 		slog.Warn("retrying smaller event page", "limit", limit/2, "reason", err)

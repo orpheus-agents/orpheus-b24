@@ -403,6 +403,53 @@ func TestFetchReducesLimitAfterQueryTimeout(t *testing.T) {
 	}
 }
 
+func TestFetchClientDeadline(t *testing.T) {
+	for _, tc := range []string{"headers", "body", "cancel"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			limits := make(chan int, 8)
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var p struct{ Offset, Limit int }
+				if json.NewDecoder(r.Body).Decode(&p) != nil || p.Offset != 41 {
+					t.Error("changed the offset after a timeout")
+				}
+				limits <- p.Limit
+				if p.Limit == 100 {
+					switch tc {
+					case "body":
+						w.WriteHeader(http.StatusOK)
+						w.(http.Flusher).Flush()
+					case "cancel":
+						cancel()
+					}
+					<-r.Context().Done()
+					return
+				}
+				_, _ = fmt.Fprint(w, `{"result":{"events":[{"eventId":41,"type":"ONIMBOTV2JOINCHAT","data":{}}],"nextOffset":42}}`)
+			}))
+			defer srv.Close()
+			c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.http.Transport = srv.Client().Transport
+			c.http.Timeout = 300 * time.Millisecond
+			c.gap = 0
+			page, err := c.Fetch(ctx, 41)
+			if tc == "cancel" {
+				if !errors.Is(err, context.Canceled) || len(limits) != 1 {
+					t.Fatal("expected cancellation without a retry", err, len(limits))
+				}
+				return
+			}
+			if err != nil || page.Validate(41) != nil || page.NextOffset != 42 || len(limits) != 2 || <-limits != 100 || <-limits != 50 {
+				t.Fatal("failed to retry the same page at half size", page, err)
+			}
+		})
+	}
+}
+
 func TestFetchStopsShrinkingAtOneOrUnrelatedError(t *testing.T) {
 	for _, tc := range []struct{ code, limits string }{
 		{"BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION", "[100 50 25 12 6 3 1]"},
