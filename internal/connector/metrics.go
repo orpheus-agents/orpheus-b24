@@ -39,7 +39,7 @@ func newMetrics() *metrics {
 		sends:      counter("delivery_attempts_total", "Calls to Bitrix24 to send replies or answer commands, including retries."),
 		failures:   counter("delivery_errors_total", "Delivery attempts that returned an error or no confirmation."),
 		retries:    counter("delivery_retries_total", "Additional delivery attempts for a previously attempted message part."),
-		discarded:  counter("delivery_discarded_total", "Parts discarded before dispatch or retry due to a failed predecessor, access change, dialog reset or expired progress."),
+		discarded:  counter("delivery_discarded_total", "Message parts discarded on commit after a failed predecessor, access change, dialog reset or progress cancellation."),
 	}
 }
 

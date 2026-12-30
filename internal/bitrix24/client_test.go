@@ -404,21 +404,30 @@ func TestFetchReducesLimitAfterQueryTimeout(t *testing.T) {
 }
 
 func TestFetchClientDeadline(t *testing.T) {
-	for _, tc := range []string{"headers", "body", "cancel"} {
+	for _, tc := range []string{"headers", "body", "503-body", "cancel"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			limits := make(chan int, 8)
+			var retryAt time.Time
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var p struct{ Offset, Limit int }
 				if json.NewDecoder(r.Body).Decode(&p) != nil || p.Offset != 41 {
 					t.Error("changed the offset after a timeout")
 				}
 				limits <- p.Limit
+				if time.Now().Before(retryAt) {
+					t.Error("ignored Retry-After on a stalled response")
+				}
 				if p.Limit == 100 {
 					switch tc {
 					case "body":
 						w.WriteHeader(http.StatusOK)
+						w.(http.Flusher).Flush()
+					case "503-body":
+						retryAt = time.Now().Add(time.Second)
+						w.Header().Set("Retry-After", "1")
+						w.WriteHeader(http.StatusServiceUnavailable)
 						w.(http.Flusher).Flush()
 					case "cancel":
 						cancel()

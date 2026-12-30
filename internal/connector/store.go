@@ -45,15 +45,34 @@ func New(db *pgxpool.Pool, core *orpheus.Client, bot *bitrix24.Client, r *config
 	return &Connector{metrics: newMetrics(), DB: db, Core: core, Bot: bot, BotID: bot.ID, Portal: bot.Portal, Routes: r, source: source, messages: messages, RetentionDays: DefaultRetentionDays}
 }
 
+// A poll can change several dialogs, including the public /id queue.
+// Publish their combined discard count only after PostgreSQL commits.
+type dialogTx struct {
+	pgx.Tx
+	discarded int64
+}
+
+func (c *Connector) transaction(ctx context.Context, fn func(*dialogTx) error) error {
+	var tx dialogTx
+	err := pgx.BeginFunc(ctx, c.DB, func(db pgx.Tx) error {
+		tx.Tx = db
+		return fn(&tx)
+	})
+	if err == nil && tx.discarded > 0 {
+		c.metrics.discarded.Add(float64(tx.discarded))
+	}
+	return err
+}
+
 type change struct {
 	ctx context.Context
-	tx  pgx.Tx
+	tx  *dialogTx
 	c   *Connector
 	s   state
 	due *time.Time
 }
 
-func (c *Connector) load(ctx context.Context, tx pgx.Tx, id string) (*change, error) {
+func (c *Connector) load(ctx context.Context, tx *dialogTx, id string) (*change, error) {
 	x := &change{ctx: ctx, tx: tx, c: c}
 	var data []byte
 	err := tx.QueryRow(ctx, "SELECT state,due FROM b24_dialogs WHERE source=$1 AND id=$2 FOR UPDATE", c.source, id).Scan(&data, &x.due)
@@ -89,7 +108,7 @@ func (x *change) save() error {
 }
 
 func (c *Connector) update(ctx context.Context, id string, fn func(*change) error) error {
-	return pgx.BeginFunc(ctx, c.DB, func(tx pgx.Tx) error {
+	return c.transaction(ctx, func(tx *dialogTx) error {
 		x, err := c.load(ctx, tx, id)
 		if err != nil {
 			return err
@@ -110,7 +129,8 @@ func (x *change) sentMessage(id int64) (bool, error) {
 }
 
 func (x *change) clearProgress() error {
-	_, err := x.tx.Exec(x.ctx, "DELETE FROM b24_outbox WHERE source=$1 AND dialog=$2 AND kind='progress' AND status='queued'", x.c.source, x.s.key())
+	tag, err := x.tx.Exec(x.ctx, "DELETE FROM b24_outbox WHERE source=$1 AND dialog=$2 AND kind='progress' AND status='queued'", x.c.source, x.s.key())
+	x.tx.discarded += tag.RowsAffected()
 	return err
 }
 
@@ -145,7 +165,8 @@ func (x *change) enqueue(kind, body string, reply, command, author int64) error 
 }
 
 func (x *change) clear() error {
-	_, err := x.tx.Exec(x.ctx, "DELETE FROM b24_outbox WHERE source=$1 AND dialog=$2 AND status='queued'", x.c.source, x.s.key())
+	tag, err := x.tx.Exec(x.ctx, "DELETE FROM b24_outbox WHERE source=$1 AND dialog=$2 AND status='queued'", x.c.source, x.s.key())
+	x.tx.discarded += tag.RowsAffected()
 	return err
 }
 
@@ -194,7 +215,7 @@ func (c *Connector) ingest(ctx context.Context, offset int64, p bitrix24.Page) e
 	if err := p.Validate(offset); err != nil {
 		return err
 	}
-	return pgx.BeginFunc(ctx, c.DB, func(tx pgx.Tx) error {
+	return c.transaction(ctx, func(tx *dialogTx) error {
 		var current int64
 		if err := tx.QueryRow(ctx, "SELECT next_offset FROM b24_sources WHERE source=$1 FOR UPDATE", c.source).Scan(&current); err != nil {
 			return err
@@ -221,7 +242,7 @@ func (c *Connector) ingest(ctx context.Context, offset int64, p bitrix24.Page) e
 	})
 }
 
-func (c *Connector) receive(ctx context.Context, tx pgx.Tx, m bitrix24.Input) error {
+func (c *Connector) receive(ctx context.Context, tx *dialogTx, m bitrix24.Input) error {
 	st, ok := c.route(m)
 	if !ok {
 		return nil

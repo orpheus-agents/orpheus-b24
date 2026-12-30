@@ -141,6 +141,7 @@ func TestPublicIDAfterGrant(t *testing.T) {
 				want = 1
 			case "reset":
 				must(t, reset())
+				expectSample(t, samples(t, c), "delivery_discarded_total", "1")
 			case "reset-during-retry":
 				c.Bot = &throttledBot{b, reset}
 				sent, err := c.dispatch(ctx)

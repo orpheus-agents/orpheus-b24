@@ -149,17 +149,16 @@ func (c *Client) do(ctx context.Context, method string, args map[string]any, dst
 	}
 	const limit = 16 << 20
 	raw, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
-	if res.StatusCode == http.StatusOK && method == "Event.get" {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return errPageTimeout
-		}
-		if len(raw) > limit {
-			return errPageTooLarge
-		}
+	pageTimeout := method == "Event.get" && errors.Is(err, context.DeadlineExceeded)
+	if res.StatusCode == http.StatusOK && method == "Event.get" && len(raw) > limit {
+		return errPageTooLarge
 	}
 	// A broken connection can recover. A complete login page or a
 	// malformed bot card means validation cannot succeed at this URL.
 	if res.StatusCode == http.StatusOK && err != nil {
+		if pageTimeout {
+			return errPageTimeout
+		}
 		return ErrUnconfirmed
 	}
 	valid := err == nil && len(raw) <= limit && json.Unmarshal(raw, &envelope) == nil
@@ -171,7 +170,8 @@ func (c *Client) do(ctx context.Context, method string, args map[string]any, dst
 		if !safeCode.MatchString(e.Code) {
 			e.Code = "HTTP_ERROR"
 		}
-		queryTimeout := method == "Event.get" && e.queryTimedOut()
+		slowBody := pageTimeout && res.StatusCode == http.StatusServiceUnavailable
+		queryTimeout := slowBody || method == "Event.get" && e.queryTimedOut()
 		switch {
 		case e.Code == "OPERATION_TIME_LIMIT":
 			e.Retry = 5 * time.Minute
@@ -196,6 +196,9 @@ func (c *Client) do(ctx context.Context, method string, args map[string]any, dst
 				c.next = until
 			}
 			c.mu.Unlock()
+		}
+		if slowBody {
+			return errPageTimeout
 		}
 		return e
 	}

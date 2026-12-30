@@ -46,7 +46,7 @@ No scrape queries the database or the portal.
 | `delivery_attempts_total` | Attempts to send a message part or command answer, including retries. |
 | `delivery_errors_total` | Attempts that failed or returned no confirmation. |
 | `delivery_retries_total` | Attempts after the first for a given part. |
-| `delivery_discarded_total` | Parts rejected at dispatch or before retry after a reset, permission change, failed predecessor or expired progress update. |
+| `delivery_discarded_total` | Parts removed from the queue or discarded before a send or retry. Includes resets, lost access, failed predecessors and cancelled progress updates. Counts only committed changes. |
 
 The process samples queue gauges immediately after recovery and 15 seconds
 after each query, with a four-second timeout. Failed queries retain the

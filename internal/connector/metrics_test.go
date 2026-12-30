@@ -75,6 +75,45 @@ func TestQueueSamplesAndCancellation(t *testing.T) {
 	expectSample(t, sample, "pending_deliveries", "1")
 	expectSample(t, sample, "pending_cancellations", "1")
 }
+
+func TestDiscardedProgressOnStop(t *testing.T) {
+	ctx := t.Context()
+	c, _ := fixture(t, nil)
+	runningTask(t, c, uuid.New(), uuid.New())
+	must(t, c.update(ctx, first, func(x *change) error {
+		return x.emit("progress", strings.Repeat("x", 20001), 0)
+	}))
+	stop := bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{command(2, "stop")}}
+	must(t, c.ingest(ctx, 2, stop))
+	must(t, c.ingest(ctx, 2, stop))
+	expectSample(t, samples(t, c), "delivery_discarded_total", "2")
+}
+
+func TestDiscardedPartsCountOnlyCommittedChanges(t *testing.T) {
+	ctx := t.Context()
+	c, _ := fixture(t, nil)
+	must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 2, Events: []bitrix24.Event{command(1, "help")}}))
+	_, err := c.DB.Exec(ctx, "ALTER TABLE b24_sources ADD CONSTRAINT force_failure CHECK (next_offset < 3)")
+	must(t, err)
+	if err := c.ingest(ctx, 2, bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{command(2, "new")}}); err == nil {
+		t.Fatal("expected page rollback")
+	}
+	expectSample(t, samples(t, c), "delivery_discarded_total", "0")
+	if err := c.update(ctx, first, func(x *change) error {
+		if err := x.clear(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}); err == nil {
+		t.Fatal("expected dialog rollback")
+	}
+	expectSample(t, samples(t, c), "delivery_discarded_total", "0")
+	c.Routes = loadRoutes(t, "allowed_chat_ids: [7]", "allowed_chat_ids: []")
+	must(t, c.recover(ctx))
+	must(t, c.recover(ctx))
+	expectSample(t, samples(t, c), "delivery_discarded_total", "1")
+}
+
 func TestDeliverySamples(t *testing.T) {
 	c, b := fixture(t, nil)
 	ctx := t.Context()

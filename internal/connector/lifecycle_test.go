@@ -212,6 +212,7 @@ func TestResetDiscardsThrottledReply(t *testing.T) {
 		t.Fatal("reserved before allowed")
 	}
 	must(t, c.ingest(ctx, 2, bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{command(2, "new")}}))
+	expectSample(t, samples(t, c), "delivery_discarded_total", "1")
 	bot.next = time.Time{}
 	must(t, c.recover(ctx))
 	sent, err = c.dispatch(ctx)

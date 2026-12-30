@@ -52,7 +52,7 @@ networks:
 
 ## 2. Register the bot and commands
 
-If the bot and commands already exist, skip to step 3 with the bot ID.
+If the bot and all five commands already exist, skip to step 3 with the bot ID.
 Otherwise, replace `my_team_orpheus` with a unique code. Run this in Bash
 with curl 8.3+ and jq. Only source a trusted, shell-compatible `.env`.
 
@@ -66,10 +66,10 @@ with curl 8.3+ and jq. Only source a trusted, shell-compatible `.env`.
   b24() {
     curl -sS --fail-with-body --variable %B24_WEBHOOK_URL \
       --expand-url "{{B24_WEBHOOK_URL}}/imbot.v2.$1" --json @- |
-      jq -er '.result.bot.id // .result.command.command // error(.error // "Missing result")'
+      jq -e '.result // error(.error // "Missing result")'
   }
 
-  bot_id=$(b24 Bot.register <<EOF
+  bot_id=$(b24 Bot.register <<EOF | jq -er '.bot.id | numbers'
   {"fields": {
     "code": "my_team_orpheus",
     "botToken": "$B24_BOT_TOKEN",
@@ -81,21 +81,33 @@ EOF
   )
   echo "bot_id: $bot_id"
 
-  for cmd in id help status stop new; do
-    b24 Command.register <<EOF
+  register_command() {
+    b24 Command.register <<EOF | jq -er --arg cmd "/$1" '
+      .command | if .command == $cmd and .hidden == false and .common == false
+      then .command else error("Check visibility and scope for " + $cmd) end'
     {
       "botId": $bot_id,
       "botToken": "$B24_BOT_TOKEN",
-      "fields": {"command": "$cmd", "common": false}
+      "fields": {
+        "command": "$1", "common": false, "hidden": false,
+        "title": {"en": "$2", "ru": "$3"}
+      }
     }
 EOF
-  done
+  }
+  register_command id "Show user and chat IDs" "Показать ID пользователя и чата"
+  register_command help "List commands" "Показать команды"
+  register_command status "Show task status and token usage" "Показать статус и расход токенов"
+  register_command stop "Stop the task" "Остановить задачу"
+  register_command new "Reset the conversation" "Сбросить диалог"
 )
 ```
 
 Expect a numeric [bot ID](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/quick-start.html)
 and [five commands](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/commands/command-register.html)
-available only in chats with the bot.
+visible in the command menu only in chats with the bot. Registration leaves
+existing commands unchanged. Use [Command.update](https://apidocs.bitrix24.com/api-reference/chat-bots/chat-bots-v2/imbot.v2/commands/command-update.html)
+to correct a hidden command.
 
 ## 3. Start with Docker Compose
 

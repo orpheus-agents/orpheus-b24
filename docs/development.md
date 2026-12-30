@@ -24,7 +24,9 @@ stream, then cancels the task.
 
 ## Before release
 
-1. [Connect a test bot](RUN.md) to a test portal and a working Orpheus worker.
+1. Start with a new test bot with no commands. Follow the [setup guide](RUN.md)
+   and confirm that Messenger lists `/id`, `/help`, `/status`, `/stop` and `/new`.
+   Connect the test portal to a working Orpheus worker.
    Check private history, two users in a group, all commands, edits, access
    revocation and files. Restart during a run and check for duplicate answers.
 2. After acceptance and review, tag the approved commit as `vX.Y.Z`.

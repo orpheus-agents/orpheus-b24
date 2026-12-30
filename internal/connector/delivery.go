@@ -23,8 +23,7 @@ type publication struct {
 // One sender serves one bot. Keep later parts behind the retrying part.
 func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 	var p publication
-	var discarded bool
-	err := pgx.BeginFunc(ctx, c.DB, func(tx pgx.Tx) error {
+	err := c.transaction(ctx, func(tx *dialogTx) error {
 		var ready bool
 		err := tx.QueryRow(ctx, `
    SELECT o.seq,o.dialog,o.generation,o.kind,o.body,o.reply_id,o.command_id,o.attempts,o.requester,o.turn_no,coalesce(o.template_id::text,''),
@@ -62,7 +61,9 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 		if err != nil {
 			return err
 		}
-		discarded = tag.RowsAffected() == 1 && status == "discarded"
+		if status == "discarded" {
+			tx.discarded += tag.RowsAffected()
+		}
 		if tag.RowsAffected() == 0 || status != "sending" {
 			p.seq = 0
 		}
@@ -70,9 +71,6 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
-	}
-	if err == nil && discarded {
-		c.metrics.discarded.Inc()
 	}
 	if err != nil || p.seq == 0 {
 		return false, err
@@ -115,9 +113,12 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 		if status == "queued" && p.stale(&x.s) {
 			status = "discarded"
 		}
-		_, err := x.tx.Exec(ack, "UPDATE b24_outbox SET status=$2,published_id=nullif($3::bigint,0),due=$4,reply_id=$5 WHERE seq=$1", p.seq, status, mid, time.Now().Add(delay), p.msg.ReplyID)
+		tag, err := x.tx.Exec(ack, "UPDATE b24_outbox SET status=$2,published_id=nullif($3::bigint,0),due=$4,reply_id=$5 WHERE seq=$1", p.seq, status, mid, time.Now().Add(delay), p.msg.ReplyID)
 		if err != nil {
 			return err
+		}
+		if status == "discarded" {
+			x.tx.discarded += tag.RowsAffected()
 		}
 		if p.kind == "answer" && status == "sent" && x.s.Generation == p.gen {
 			x.s.remember(record{Role: "previous_agent_answer", Text: p.msg.Text, ID: mid, Turn: p.turn})
@@ -126,9 +127,6 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 	})
 	if err != nil {
 		return false, err
-	}
-	if status == "discarded" {
-		c.metrics.discarded.Inc()
 	}
 	if apiErr != nil && apiErr.Fatal() {
 		return false, apiErr

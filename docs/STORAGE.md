@@ -17,9 +17,12 @@ Compose maps host `127.0.0.1:8083` to container `:8080`. The standalone `LISTEN_
 ## Polling recovery
 
 `Event.get` starts with 100 events and a 20-second deadline per request.
-The connector halves the limit down to one event if the response exceeds
-16 MiB, the client deadline expires before the portal responds, or the portal
-returns HTTP 503 with [`BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION`](https://apidocs.bitrix24.com/settings/performance/limits.html).
+The connector halves the limit down to one event on any of these failures.
+
+- A response exceeds 16 MiB.
+- The client times out waiting for headers or reading an HTTP 200 or 503 body.
+- The portal returns HTTP 503 with [`BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION`](https://apidocs.bitrix24.com/settings/performance/limits.html).
+
 Look for `retrying smaller event page` in the logs. The reason and new limit
 identify the retry. It keeps the same offset and honors `Retry-After`.
 Other errors do not shrink the page. If a single event still fails, the
