@@ -22,7 +22,9 @@ and records each applied version in `goose_db_version`.
 
 When upgrading from v0.1.0, update the Compose file and image together.
 Keep the database volume. The first migration uses the existing tables,
-including pending deliveries and their delivery IDs.
+including pending deliveries and their delivery IDs. It reuses all six
+secondary indexes without blocking writes. If an index is missing or
+invalid, restore it concurrently before retrying the upgrade.
 
 **Running `migrate down` rolls back one version. Reverting the first
 migration drops all three connector tables and their data.**

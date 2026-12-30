@@ -47,6 +47,7 @@ Read [README.md](README.md).
 * Edit SQL in `internal/store/queries/`, then run `make generate`; do not edit `internal/store/db/` by hand.
 * Keep data changes and DDL operations in separate migrations.
 * On live tables, build indexes concurrently in a separate nontransactional Goose migration. Add replacement CHECK constraints with `NOT VALID`, validate under the weaker lock, then drop the old constraint in a short catalog change.
+* A baseline migration must keep writes available when adopting a supported schema. Test the upgrade while a concurrent writer holds table locks.
 * Test new migrations in both directions against the test database.
 
 ## Documentation

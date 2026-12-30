@@ -23,6 +23,8 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	}
 	schema := "test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "500ms"
+	cfg.MaxConns = max(cfg.MaxConns, 2)
 	db, err := pgxpool.NewWithConfig(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -68,8 +70,8 @@ func TestMigrationRoundTrip(t *testing.T) {
 }
 
 // Keep the upgrade fixture identical to migrations/001.sql from tag v0.1.0.
-func TestUpgradeFromV010(t *testing.T) {
-	db := testPool(t)
+func installV010(t *testing.T, db *pgxpool.Pool) {
+	t.Helper()
 	ctx := t.Context()
 	schema, err := os.ReadFile("testdata/v0.1.0.sql")
 	if err != nil {
@@ -78,6 +80,24 @@ func TestUpgradeFromV010(t *testing.T) {
 	if _, err := db.Exec(ctx, string(schema)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestIncompleteBaseline(t *testing.T) {
+	db := testPool(t)
+	installV010(t, db)
+	ctx := t.Context()
+	if _, err := db.Exec(ctx, "DROP INDEX b24_pending"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(ctx, db, "up"); err == nil || !strings.Contains(err.Error(), "incomplete v0.1.0") {
+		t.Fatalf("expected incomplete schema error, got %v", err)
+	}
+}
+
+func TestUpgradeFromV010(t *testing.T) {
+	db := testPool(t)
+	installV010(t, db)
+	ctx := t.Context()
 	if _, err := db.Exec(ctx, `
 		INSERT INTO b24_sources(source,next_offset) VALUES ('bot',33);
 		INSERT INTO b24_dialogs(source,id,state) VALUES ('bot','chat','{"History":[{"Text":"hello"}]}');
@@ -85,6 +105,17 @@ func TestUpgradeFromV010(t *testing.T) {
 		VALUES ('bot','chat',2,'answer','first',1,0,9,'b7f2360e-339c-42ea-805a-1e54b667af7f');
 		INSERT INTO b24_outbox(source,dialog,generation,kind,body,reply_id,command_id,previous_seq)
 		SELECT source,dialog,generation,kind,'second',0,0,seq FROM b24_outbox;`); err != nil {
+		t.Fatal(err)
+	}
+	// Keep ordinary writer locks on both indexed tables throughout adoption.
+	writer, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Rollback(ctx) }()
+	if _, err := writer.Exec(ctx, `
+		UPDATE b24_dialogs SET due = now() WHERE source = 'bot';
+		UPDATE b24_outbox SET due = now() WHERE source = 'bot'`); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
