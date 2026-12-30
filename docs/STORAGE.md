@@ -22,7 +22,12 @@ and records each applied version in `goose_db_version`.
 
 The initial migration creates an empty schema. For unversioned v0.1.0
 installations, run the v0.2.0 migration first. Existing versioned databases
-skip the initial migration.
+skip the initial migration. From v0.2.0, `migrate up` adds the agent
+message ID and final answer order (migration 2), then the mention target's
+ID and name (migration 3). Migrations 4 and 5 build partial indexes
+concurrently to count occupied workflow slots and find progress messages
+by agent message ID. Existing queued messages keep their
+delivery IDs and have no mention target.
 
 **Running `migrate down` rolls back one version. Reverting the first
 migration drops all three connector tables and their data.**
@@ -69,13 +74,21 @@ the delivery ID and retry time across restarts. Without a receipt, the last
 attempt stays `unknown`. Private command answers cannot safely retry a 503
 unless the portal explicitly rejected the request due to a rate limit.
 An interrupted send without a stored UUID or with no attempts left stays
-`unknown`. Check the chat before resending. Later parts wait for a receipt
-and are discarded if the preceding part ends as `failed` or `unknown`.
+`unknown`. Check the chat before resending. A failed or unconfirmed part
+blocks the rest of that answer, even across a previously published comment.
+
+For a personal mention, the sender checks membership and the exact saved
+name before reserving a send slot. A reset during lookup discards the answer. Waiting
+for the portal rate limit does not count as a send attempt.
 
 A slow database write retries the receipt without sending the message again.
+Each retry checks whether the comment has since become a final answer.
 When a progress update becomes a final answer with identical ID and text,
-the connector reuses its delivery. A failed run still delivers the available
-answer. A separate notice explains known errors in the configured language
+the connector keeps the original delivery ID, attempts and retry time.
+History and retries follow the final answer order. The connector leaves
+published comments in place and never posts them twice.
+A failed run still delivers the available answer.
+A separate notice explains known errors in the configured language
 and includes the error code when valid. Internal error details stay out of
 the chat and the notice stays out of history.
 
@@ -125,4 +138,7 @@ Progress updates and retries expire on `/stop`, when the run finishes or when co
 
 Protect the database and backups. They contain private messages. `B24_RETENTION_DAYS` defaults to 30. Set it to 0 to disable cleanup.
 
-Cleanup runs at startup and hourly. It removes expired sent and discarded records unless pending parts depend on them. Current reply IDs survive without text. Unresolved deliveries, chat history and Orpheus records remain.
+Cleanup runs at startup and hourly. It keeps records needed by pending parts
+and progress receipts for unfinished runs. Other expired sent and discarded
+records are removed. Current reply IDs survive without text or mention targets.
+Unresolved deliveries, chat history and Orpheus records remain.

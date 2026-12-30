@@ -6,7 +6,10 @@ Start with a working [Orpheus 0.28.0+ deployment](PROCESS.md#orpheus).
 
 ## 1. Configure the connector
 
-Run once from the repository root. Skip `make image` for a published image.
+For a new installation, run these commands from the repository root.
+For a published image, skip `make image` and set `B24_IMAGE` in `.env`.
+For an upgrade, keep the existing `.env` and workflows. Follow the
+[upgrade steps](#3-start-with-docker-compose).
 
 ```sh
 make image
@@ -19,7 +22,7 @@ In Bitrix24, open **Developers → Other → Incoming webhook**. Grant only
 `imbot`, save the webhook and [check API access](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/revision-get.html).
 For [delivery recovery](STORAGE.md#delivery-recovery), the portal must honor
 [`fields.templateId`](https://apidocs.bitrix24.com/api-reference/chat-bots/chat-bots-v2/imbot.v2/messages/chat-message-send.html).
-Before using an older portal, send the same test message twice with one
+After registration on an older portal, send the same test message twice with one
 lowercase UUIDv4. Both calls must return the same message ID.
 Fill in `.env`. Keep secrets out of Git and logs.
 
@@ -32,7 +35,9 @@ Fill in `.env`. Keep secrets out of Git and logs.
 | `ORPHEUS_API_KEY` | One service key from Orpheus `PUBLIC_API_KEYS`, without the `Bearer` prefix |
 | `B24_LANGUAGE` | Connector replies in `en` (default) or `ru` |
 | `B24_RETENTION_DAYS` | [Delivery record retention](STORAGE.md#retention) in days, default `30` |
-| `B24_IMAGE` | Optional. For a release, set `retailcrm/orpheus-b24:<version>` without the leading `v` |
+| `B24_IMAGE` | Defaults to `orpheus-b24:local`. For a release, use `retailcrm/orpheus-b24:<version>` without the leading `v` |
+| `AGENTBOX_API_KEY` | Optional. Enables [file clarifications during a run](WORKFLOWS.md#restore-and-clarify) with a configured file service |
+| `AGENTBOX_API_URL` | Optional custom AgentBox API endpoint |
 
 ### Reach Orpheus in another Compose project
 
@@ -52,9 +57,13 @@ networks:
 
 ## 2. Register the bot and commands
 
-If the bot and all five commands already exist, skip to step 3 with the bot ID.
-Otherwise, replace `my_team_orpheus` with a unique code. Run this in Bash
-with curl 8.3+ and jq. Only source a trusted, shell-compatible `.env`.
+For an existing bot, keep its ID and token. Skip registration and run only
+the missing command registrations with that ID. If all five exist, go to step 3.
+
+For a new bot, replace `my_team_orpheus` with a unique code. For
+[group discussion](WORKFLOWS.md#group-discussion), change `type` to
+`supervisor` here and in the workflow. Use Bash, curl 8.3+ and jq.
+Only source a trusted, shell-compatible `.env`.
 
 ```bash
 (
@@ -111,13 +120,19 @@ to correct a hidden command.
 
 ## 3. Start with Docker Compose
 
-For an upgrade, use the Compose file from the same release as the image.
-See [database migrations](STORAGE.md#database-migrations).
+For a published upgrade, use the matching `compose.yaml`, set `B24_IMAGE`,
+then run `docker compose pull`. Keep your database volume and access lists.
+[Check the migration path](STORAGE.md#database-migrations) before starting.
+Explicit settings still apply. If omitted, `max_session_tokens` now defaults
+to 100,000,000 and `send_commentary_messages` to `true`. Review your
+[agent settings](WORKFLOWS.md#agent-settings) and add the
+[mention instruction](WORKFLOWS.md#personal-mentions) to existing workflows
+if needed.
 
 Edit the YAML between the two `---` lines in `workflows.local/assistant.md`.
 Set `bitrix24.bot_id` to the bot ID and use active Orpheus names for `profile`
-and `sandbox_template`. Leave both access lists empty. Keep the file readable
-by UID 65532. Stop any other process polling this bot.
+and `sandbox_template`. On first install leave both access lists empty.
+Keep the file readable by UID 65532. Stop any other process polling this bot.
 
 ```sh
 docker compose run --rm --no-deps connector check &&

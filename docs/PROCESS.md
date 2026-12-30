@@ -13,8 +13,7 @@ Blank keys and ASCII control characters, including line breaks, are invalid.
 Use Orpheus 0.28.0 or later. Each workflow needs an active profile, an active
 account and a sandbox template that supports the profile's harness.
 
-The public Go client validates each distinct pair once per pass, up to four pairs at a time. The whole
-pass has a 30-second deadline. Each catalog response is limited to 1 MiB.
+For each bot, the public Go client checks each distinct profile and template pair once per pass, up to four pairs at a time. Each pass has a 30-second deadline. Each catalog response is limited to 1 MiB.
 
 ## Startup
 
@@ -61,14 +60,20 @@ The process samples queue gauges immediately after recovery and 15 seconds
 after each query, with a four-second timeout. Failed queries retain the
 previous values and timestamp. Delivery counters change at dispatch.
 
+## Run limits and draining
+
 Each workflow reserves up to `max_concurrent_runs` slots (default 10).
 A pending submission, active run or cancellation occupies one slot per dialog.
-Clarifications use the same slot. Set `draining: true` to pause submissions
-and retries while collecting results. Queued work survives a restart.
+Clarifications use the same slot. Set `draining: true` to pause new runs,
+clarifications and submission retries. Polling, cancellations and result
+delivery continue. Change it back to `false` and reload to resume queued work.
 
+## Replies
 
 Goldmark parses Markdown. The connector renders headings, emphasis,
 strikethrough and code as [Bitrix24 BB codes](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/messages/message-formatting.html).
 Long answers and unsupported constructs keep their source text.
-The connector neutralizes actionable tags. A best-effort activity indicator runs during
-processing. Rate limits can suppress it. The process writes JSON logs.
+The connector neutralizes actionable tags except for a [verified personal mention](WORKFLOWS.md#personal-mentions).
+The activity indicator updates at most once every 20 seconds per run,
+even when the event stream reconnects. Rate limits can suppress it.
+The process writes JSON logs.

@@ -369,30 +369,58 @@ func (c *Connector) verify(ctx context.Context, id string, f follow) error {
 	})
 }
 
+// Delivered clarifications enter history only after the run ends.
+func (s *state) knowsAuthor(run api.Run, id int64, name string) bool {
+	matches := func(h record) bool { return h.Author == id && h.Name == name }
+	if slices.ContainsFunc(s.History, matches) {
+		return true
+	}
+	for _, f := range s.Follow {
+		if f.Withdrawn || f.Delivery != api.MessageDeliveryStatusDelivered || f.Op.RunID != run.ID || f.Op.SessionID != run.SessionID {
+			continue
+		}
+		if f.Request.any(func(m bitrix24.Input) bool { return m.Author == id && m.Name == name }) || f.Request.hasContext(matches) {
+			return true
+		}
+	}
+	return false
+}
+
 func (x *change) complete(r api.Run) error {
 	s := &x.s
-	text := s.finish(r, x.c.messages)
+	raw := s.finish(r, x.c.messages)
+	part := db.EnqueuePartParams{Kind: "answer"}
+	group := strings.HasPrefix(s.Dialog, "chat")
+	if group {
+		part.ReplyID = s.Anchor
+	}
+	reply := part.ReplyID
+	flush := func(text string) error {
+		if text == "" {
+			return nil
+		}
+		text = bitrix24.Format(text)
+		if group && part.PreviousSeq == nil && r.Status == api.RunStatusCompleted {
+			id, label, plain := bitrix24.SplitAddress(raw, text)
+			text = plain
+			if id > 0 && s.knowsAuthor(r, id, label) {
+				part.MentionUserID = &id
+				part.MentionName = &label
+			}
+		}
+		return x.enqueue(text, &part)
+	}
 	if len(s.Answers) > 0 && s.LastProgress != uuid.Nil && (r.Status == api.RunStatusCompleted || r.Status == api.RunStatusFailed) {
-		var err error
-		if text, err = x.promote(); err != nil {
+		if err := x.promote(&part, flush); err != nil {
 			return err
 		}
-	} else {
-		text = bitrix24.Format(text)
+	} else if err := flush(raw); err != nil {
+		return err
 	}
 	s.Answers = nil
 	x.wake(0)
 	if err := x.clearProgress(); err != nil {
 		return err
-	}
-	var reply int64
-	if strings.HasPrefix(s.Dialog, "chat") {
-		reply = s.Anchor
-	}
-	if text != "" {
-		if err := x.emit("answer", text, reply); err != nil {
-			return err
-		}
 	}
 	if r.Status == api.RunStatusFailed {
 		code := ""

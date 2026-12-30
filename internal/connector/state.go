@@ -31,12 +31,13 @@ type request struct {
 }
 
 type record struct {
-	Role, Text string
-	Name       string  `json:",omitempty"`
-	Sent       int64   `json:",omitempty"`
-	Files      []int64 `json:",omitempty"`
-	ID, Author int64
-	Turn       int64
+	Role, Text  string
+	Name        string  `json:",omitempty"`
+	Sent        int64   `json:",omitempty"`
+	Files       []int64 `json:",omitempty"`
+	ID, Author  int64
+	Turn        int64
+	AnswerOrder int64 `json:",omitempty"`
 }
 
 type answerPart struct {
@@ -178,12 +179,13 @@ func (s *state) dropSession() {
 }
 
 func (s *state) remember(rec record) {
-	// Receipts may arrive after a later request. Keep each run's requests
-	// before its answer, preserving the order of confirmations within each.
+	// Receipts may arrive out of order, including progress already published
+	// before the final answer was assembled.
 	i := len(s.History)
 	for i > 0 {
 		prev := s.History[i-1]
-		if prev.Turn < rec.Turn || prev.Turn == rec.Turn && (rec.Role == "previous_agent_answer" || prev.Role != "previous_agent_answer") {
+		if prev.Turn < rec.Turn || prev.Turn == rec.Turn && (prev.Role != "previous_agent_answer" ||
+			rec.Role == "previous_agent_answer" && prev.AnswerOrder <= rec.AnswerOrder) {
 			break
 		}
 		i--

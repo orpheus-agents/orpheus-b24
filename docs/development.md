@@ -47,8 +47,11 @@ stream, then cancels the task.
 1. Start with a new test bot with no commands. Follow the [setup guide](RUN.md)
    and confirm that Messenger lists `/id`, `/help`, `/status`, `/stop` and `/new`.
    Connect the test portal to a working Orpheus worker.
-   Check private history, two users in a group, all commands, edits, access
-   revocation and files. Restart during a run and check for duplicate answers.
+   Check private history, all commands, edits, access revocation and files.
+   In a group, verify a shared conversation with two users, a personal
+   mention and a pending reply after the recipient loses access. Check that
+   a failed run preserves its answer. Restart during a run and check for
+   duplicates. Record which scenarios were simulated.
 2. After acceptance and review, tag the approved commit as `vX.Y.Z`.
    Only a version tag pushed to the official repository publishes an image.
    CI reads the `DOCKERHUB_USERNAME` variable and `DOCKERHUB_TOKEN` secret.

@@ -48,7 +48,7 @@ func TestMigrationRoundTrip(t *testing.T) {
 		direction string
 		version   int
 	}{
-		{"up", 2}, {"up", 2}, {"down", 1}, {"down", 0}, {"up", 2},
+		{"up", 5}, {"up", 5}, {"down", 4}, {"down", 3}, {"down", 2}, {"down", 1}, {"down", 0}, {"up", 5},
 	} {
 		if err := Run(ctx, db, step.direction); err != nil {
 			t.Fatal(step.direction, err)
@@ -56,6 +56,25 @@ func TestMigrationRoundTrip(t *testing.T) {
 		var version int
 		if err := db.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil || version != step.version {
 			t.Fatalf("%s: version %d, want %d: %v", step.direction, version, step.version, err)
+		}
+		for name, since := range map[string]int{"b24_occupied_slots": 4, "b24_progress_parts": 5} {
+			var indexed bool
+			if err := db.QueryRow(ctx, "SELECT EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass($1) AND indisvalid)", name).Scan(&indexed); err != nil || indexed != (step.version >= since) {
+				t.Fatalf("%s at version %d: valid=%t, err=%v", name, step.version, indexed, err)
+			}
+		}
+		var columns int
+		want := 0
+		if step.version >= 2 {
+			want += 2
+		}
+		if step.version >= 3 {
+			want += 2
+		}
+		if err := db.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns
+ WHERE table_schema=current_schema() AND table_name='b24_outbox'
+ AND column_name IN ('agent_message_id','answer_order','mention_user_id','mention_name')`).Scan(&columns); err != nil || columns != want {
+			t.Fatalf("delivery columns at version %d: %d, %v", step.version, columns, err)
 		}
 		for _, name := range []string{
 			"b24_sources", "b24_dialogs", "b24_outbox", "b24_due", "b24_pending",
@@ -75,8 +94,10 @@ func TestUpPreservesVersionedQueue(t *testing.T) {
 	if err := Run(ctx, db, "up"); err != nil {
 		t.Fatal(err)
 	}
-	if err := Run(ctx, db, "down"); err != nil {
-		t.Fatal(err)
+	for range 4 {
+		if err := Run(ctx, db, "down"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := db.Exec(ctx, `INSERT INTO b24_sources(source,next_offset) VALUES ('bot',19);
  INSERT INTO b24_dialogs(source,id,state) VALUES ('bot','chat','{"Turn":2}');
@@ -91,7 +112,8 @@ func TestUpPreservesVersionedQueue(t *testing.T) {
 	if err := db.QueryRow(ctx, `SELECT string_agg(seq||body, ',' ORDER BY seq) FROM b24_outbox o
  JOIN b24_dialogs d ON (d.source,d.id)=(o.source,o.dialog)
  JOIN b24_sources s ON s.source=d.source
- WHERE next_offset=19 AND state->>'Turn'='2' AND status='queued'`).Scan(&result); err != nil || result != "1one,2two" {
+ WHERE next_offset=19 AND state->>'Turn'='2' AND status='queued' AND answer_order IS NULL
+ AND mention_user_id IS NULL AND mention_name IS NULL`).Scan(&result); err != nil || result != "1one,2two" {
 		t.Fatal(result, err)
 	}
 }

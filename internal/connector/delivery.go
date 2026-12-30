@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/orpheus-agents/orpheus-b24/internal/bitrix24"
 	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
@@ -16,14 +17,32 @@ const maxSendAttempts = 3
 
 // One sender serves one bot. Keep later parts behind the retrying part.
 func (c *Connector) dispatch(ctx context.Context) (bool, error) {
-	var p db.NextDeliveryRow
-	var msg bitrix24.Outgoing
-	err := c.transaction(ctx, func(tx *dialogTx) error {
-		var err error
-		p, err = tx.NextDelivery(ctx, c.source)
-		if err != nil {
-			return err
+	p, err := db.New(c.DB).NextDelivery(ctx, c.source)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	workflow, dialog, _ := strings.Cut(p.Dialog, "/")
+	msg := bitrix24.Outgoing{
+		DialogID: dialog, Text: p.Body, ReplyID: p.ReplyID,
+		CommandID: p.CommandID, TemplateID: p.TemplateID,
+	}
+	if p.Ready && p.Kind == "answer" && p.MentionUserID != nil && p.MentionName != nil && strings.HasPrefix(dialog, "chat") {
+		id := *p.MentionUserID
+		w := c.Routes.Resolve(dialog, id)
+		if w != nil && w.ID == workflow && c.Bot.MemberName(ctx, dialog, id) == *p.MentionName {
+			msg.Text = bitrix24.Mention(msg.Text, id, *p.MentionName)
+		} else {
+			// A throttled lookup must not trigger another lookup after the cooldown.
+			p.MentionUserID, p.MentionName = nil, nil
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	err = c.transaction(ctx, func(tx *dialogTx) error {
 		x, err := c.load(ctx, tx, p.Dialog)
 		if err != nil {
 			return err
@@ -37,10 +56,9 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 		if err != nil {
 			return err
 		}
-		p.Kind = current.Kind
-		msg = bitrix24.Outgoing{
-			DialogID: x.s.Dialog, Text: p.Body, ReplyID: p.ReplyID,
-			CommandID: p.CommandID, TemplateID: p.TemplateID,
+		if current.Status != "queued" || current.Kind != p.Kind {
+			p.Seq = 0
+			return nil
 		}
 		status := "sending"
 		w := c.Routes.Chat(x.s.Dialog)
@@ -52,7 +70,9 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 			status = "discarded"
 		} else if next := c.Bot.ReserveSend(msg); !next.IsZero() {
 			// Leave the row queued and cancellable. A local delay is not an attempt.
-			err = tx.DeferDelivery(ctx, db.DeferDeliveryParams{Seq: p.Seq, Due: next})
+			err = tx.DeferDelivery(ctx, db.DeferDeliveryParams{
+				Seq: p.Seq, Due: next, MentionUserID: p.MentionUserID, MentionName: p.MentionName,
+			})
 			p.Seq = 0
 			return err
 		}
@@ -80,31 +100,31 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 		c.metrics.retries.Inc()
 	}
 	mid, sendErr := c.Bot.SendReserved(ctx, msg)
-	status := "sent"
+	sendStatus := "sent"
 	delay := time.Duration(0)
 	var apiErr *bitrix24.Error
 	if sendErr != nil {
 		c.metrics.failures.Inc()
-		status = "unknown"
+		sendStatus = "unknown"
 		canRetry := p.Attempts+1 < maxSendAttempts
 		if errors.As(sendErr, &apiErr) {
 			switch {
 			case apiErr.Retry > 0 && canRetry && (msg.TemplateID != "" || apiErr.RateLimited()):
 				delay = max(apiErr.Retry, time.Second<<p.Attempts)
-				status = "queued"
+				sendStatus = "queued"
 			case apiErr.Code == "MESSAGE_NOT_FOUND" && apiErr.Status == 400 && msg.ReplyID > 0 && strings.HasPrefix(msg.DialogID, "chat") && canRetry:
 				// The portal rejected the quote. Retry the same part without it.
 				msg.ReplyID = 0
-				status = "queued"
+				sendStatus = "queued"
 			case apiErr.Status < 500 && apiErr.Status != 408 || apiErr.RateLimited():
-				status = "failed"
+				sendStatus = "failed"
 			}
 		}
-		if status == "unknown" && msg.TemplateID != "" && canRetry {
+		if sendStatus == "unknown" && msg.TemplateID != "" && canRetry {
 			delay = time.Second << p.Attempts
-			status = "queued"
+			sendStatus = "queued"
 		}
-		slog.Warn("Bitrix24 publication", "seq", p.Seq, "status", status, "error", sendErr)
+		slog.Warn("Bitrix24 publication", "seq", p.Seq, "status", sendStatus, "error", sendErr)
 	}
 	// Retry only the database receipt. A slow poll may hold this row for
 	// up to pageWriteTimeout. A retry must never send a second command.
@@ -118,6 +138,8 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 			if current.Status != "sending" {
 				return nil
 			}
+			// A promotion can commit between a rollback and this retry.
+			status := sendStatus
 			p.Kind = current.Kind
 			if status == "queued" && stale(p, &x.s) {
 				status = "discarded"
@@ -132,7 +154,7 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 				x.tx.discarded += n
 			}
 			if p.Kind == "answer" && status == "sent" && x.s.Generation == p.Generation {
-				x.s.remember(record{Role: "previous_agent_answer", Text: msg.Text, ID: mid, Turn: p.TurnNo})
+				x.s.remember(record{Role: "previous_agent_answer", Text: msg.Text, ID: mid, Turn: p.TurnNo, AnswerOrder: current.Position})
 			}
 			return nil
 		})
@@ -161,35 +183,64 @@ func stale(p db.NextDeliveryRow, s *state) bool {
 	return p.Kind == "progress" && (p.TurnNo != s.Turn || !s.canReportProgress())
 }
 
-// A progress message may become the answer without changing its ID. Reuse
-// its receipts (including an in-flight send) only for the same rendered text.
-func (x *change) promote() (string, error) {
+// Flush new text before each reused receipt, in the order chosen by
+// Orpheus. A retry keeps its template ID, attempts and deadline.
+func (x *change) promote(part *db.EnqueuePartParams, flush func(string) error) error {
 	s := &x.s
+	ids := make([]uuid.UUID, len(s.Answers))
+	for i, answer := range s.Answers {
+		ids[i] = answer.ID
+	}
+	rows, err := x.tx.ProgressParts(x.ctx, db.ProgressPartsParams{
+		Source: x.c.source, Dialog: s.key(), Generation: s.Generation, TurnNo: s.Turn, MessageIds: ids,
+	})
+	if err != nil {
+		return err
+	}
+	byMessage := make(map[uuid.UUID][]db.ProgressPartsRow)
+	for _, row := range rows {
+		byMessage[*row.AgentMessageID] = append(byMessage[*row.AgentMessageID], row)
+	}
 	var remaining []string
 	for _, answer := range s.Answers {
-		rows, err := x.tx.ProgressParts(x.ctx, db.ProgressPartsParams{Source: x.c.source, Dialog: s.key(), Generation: s.Generation, TurnNo: s.Turn, AgentMessageID: &answer.ID})
-		if err != nil {
-			return "", err
+		// Compare against the original progress chunks. Keep unpublished
+		// messages as Markdown until we know the complete text to send.
+		prior := byMessage[answer.ID]
+		if len(prior) == 0 {
+			remaining = append(remaining, answer.Text)
+			continue
 		}
-		parts := bitrix24.Parts(bitrix24.Format(answer.Text))
-		var ids []int64
-		for i, row := range rows {
-			if i >= len(parts) || row.Body != parts[i] || (row.Status != "sent" && row.Status != "sending") {
+		parts := bitrix24.Parts(bitrix24.Format(answer.Text), nil)
+		used := 0
+		for _, row := range prior {
+			if used == len(parts) || row.Body != parts[used] || row.Attempts == 0 {
 				break
 			}
-			ids = append(ids, row.Seq)
+			if len(remaining) > 0 {
+				if err := flush(strings.Join(remaining, "\n\n")); err != nil {
+					return err
+				}
+				remaining = nil
+			}
+			order, err := x.tx.PromotePart(x.ctx, db.PromotePartParams{Seq: row.Seq, PreviousSeq: part.PreviousSeq})
+			if err != nil {
+				return err
+			}
 			if row.PublishedID != nil {
-				s.remember(record{Role: "previous_agent_answer", Text: row.Body, ID: *row.PublishedID, Turn: s.Turn})
+				s.remember(record{Role: "previous_agent_answer", Text: row.Body, ID: *row.PublishedID, Turn: s.Turn, AnswerOrder: order})
 			}
+			part.PreviousSeq = &row.Seq
+			part.ReplyID = 0
+			used++
 		}
-		if len(ids) > 0 {
-			if err := x.tx.PromoteParts(x.ctx, ids); err != nil {
-				return "", err
+		if used == 0 {
+			remaining = append(remaining, answer.Text)
+		} else if used < len(parts) {
+			// A continuation of a previously split message is already plain text.
+			if err := x.enqueue(strings.Join(parts[used:], ""), part); err != nil {
+				return err
 			}
-		}
-		if len(ids) < len(parts) {
-			remaining = append(remaining, strings.Join(parts[len(ids):], ""))
 		}
 	}
-	return strings.Join(remaining, "\n\n"), nil
+	return flush(strings.Join(remaining, "\n\n"))
 }

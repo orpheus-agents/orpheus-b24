@@ -27,13 +27,22 @@ import (
 )
 
 type fakeBot struct {
-	sent    chan bitrix24.Outgoing
-	page    bitrix24.Page
-	sendErr error
+	reserve    func() time.Time
+	memberName func(string, int64) string
+	sent       chan bitrix24.Outgoing
+	page       bitrix24.Page
+	sendErr    error
 }
 
 func (c *Connector) ingest(ctx context.Context, offset int64, p bitrix24.Page) error {
 	return c.savePage(ctx, offset, p, time.Now())
+}
+
+func (b *fakeBot) MemberName(_ context.Context, dialog string, id int64) string {
+	if b.memberName == nil {
+		return ""
+	}
+	return b.memberName(dialog, id)
 }
 
 func (b *fakeBot) Validate(context.Context) error { return nil }
@@ -44,7 +53,12 @@ func (b *fakeBot) Fetch(_ context.Context, offset int64, _ int) (bitrix24.Page, 
 	return bitrix24.Page{NextOffset: offset, Events: []bitrix24.Event{}}, nil
 }
 
-func (b *fakeBot) ReserveSend(bitrix24.Outgoing) time.Time { return time.Time{} }
+func (b *fakeBot) ReserveSend(bitrix24.Outgoing) time.Time {
+	if b.reserve != nil {
+		return b.reserve()
+	}
+	return time.Time{}
+}
 
 func (b *fakeBot) SendReserved(_ context.Context, m bitrix24.Outgoing) (int64, error) {
 	b.sent <- m

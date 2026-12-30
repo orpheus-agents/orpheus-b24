@@ -24,6 +24,7 @@ import (
 type Transport interface {
 	Validate(context.Context) error
 	Fetch(context.Context, int64, int) (bitrix24.Page, error)
+	MemberName(context.Context, string, int64) string
 	ReserveSend(bitrix24.Outgoing) time.Time
 	SendReserved(context.Context, bitrix24.Outgoing) (int64, error)
 }
@@ -182,30 +183,28 @@ func (x *change) clearProgress() error {
 }
 
 func (x *change) emit(kind, body string, reply int64) error {
-	return x.enqueue(kind, body, reply, 0, 0)
+	return x.enqueue(body, &db.EnqueuePartParams{Kind: kind, ReplyID: reply})
 }
 
-func (x *change) enqueue(kind, body string, reply, command, author int64) error {
-	var mid *uuid.UUID
-	if kind == "progress" && x.s.LastProgress != uuid.Nil {
-		mid = &x.s.LastProgress
+func (x *change) enqueue(body string, part *db.EnqueuePartParams) error {
+	part.Source, part.Dialog = x.c.source, x.s.key()
+	part.Generation, part.TurnNo = x.s.Generation, x.s.Turn
+	if part.Kind == "progress" && x.s.LastProgress != uuid.Nil {
+		part.AgentMessageID = &x.s.LastProgress
 	}
-	var previous *int64
-	for _, part := range bitrix24.Parts(body) {
-		var templateID *uuid.UUID
-		if !bitrix24.UsesCommandAnswer(x.s.Dialog, command) {
-			templateID = new(uuid.New())
+	for _, text := range bitrix24.Parts(body, part.MentionUserID) {
+		part.Body = text
+		if !bitrix24.UsesCommandAnswer(x.s.Dialog, part.CommandID) {
+			part.TemplateID = new(uuid.New())
 		}
-		seq, err := x.tx.EnqueuePart(x.ctx, db.EnqueuePartParams{
-			Source: x.c.source, Dialog: x.s.key(), Generation: x.s.Generation, Kind: kind,
-			Body: part, ReplyID: reply, CommandID: command, Requester: author,
-			PreviousSeq: previous, TurnNo: x.s.Turn, TemplateID: templateID, AgentMessageID: mid,
-		})
+		seq, err := x.tx.EnqueuePart(x.ctx, *part)
 		if err != nil {
 			return err
 		}
-		previous = &seq
-		reply = 0
+		part.PreviousSeq = &seq
+		part.ReplyID = 0
+		part.MentionUserID = nil
+		part.MentionName = nil
 	}
 	return nil
 }

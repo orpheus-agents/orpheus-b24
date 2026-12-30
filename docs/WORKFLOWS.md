@@ -17,11 +17,44 @@ allowed_chat_ids: [7]
 - Groups require a listed chat and an explicit user list. **An empty user list lets every human in a listed group start, stop and reset tasks.** A missing or null list is invalid.
 - In groups, mention the bot. You can also reply to the bot in the same chat. The first part of the answer quotes the question. An author's edit or deletion applies if the connector receives it before the first dispatch to Orpheus.
 
+### Personal mentions
+
+The [sample instructions](../workflows/assistant.md) let the agent address
+one author at the start of a final group answer with `[USER=123]Name[/USER]`.
+Use the sender ID and exact name from the conversation. Authors of confirmed
+clarifications qualify even before the connector saves them to history.
+To enable this in an existing workflow, copy the mention instruction into the body.
+
+Before each attempt the connector checks access and looks up the author in the [chat member list](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/chats/chat-user-list.html).
+The first part reserves room for the mention within the 20,000-character limit.
+The lookup covers up to 200 recent participants. Unverified names stay plain
+text. If the lookup triggers a rate limit, the connector sends plain text
+after the cooldown. Commands, progress messages and mass mentions cannot
+trigger a personal mention.
+
+The connector skips group progress messages that start with a personal
+mention. If Orpheus turns one into a final answer, the connector verifies
+the recipient and sends the reply once.
+
+### Multiple bots
+
 Each bot routes a chat to one workflow. Give every workflow a unique ID.
 For a second bot set a different `bot_id` and `token_env`. Use a separate
 `webhook_env` for another portal. Pass those variables to the container.
 Keep credentials and bot-specific file services separate. The same chat ID
 on another bot has its own queue, session and history.
+
+Compose only forwards the default variables. For example, put the second
+token in `.env` and add this mapping to `compose.override.yaml` before
+running `docker compose up -d`. Use `token_env: SECOND_BOT_TOKEN` in the
+second workflow. Map a second webhook the same way if needed.
+
+```yaml
+services:
+  connector:
+    environment:
+      SECOND_BOT_TOKEN: ${SECOND_BOT_TOKEN:?Set the second bot token}
+```
 
 ## Agent settings
 
@@ -77,8 +110,10 @@ The first request selects a profile and template until `/new`. If a reload
 removes that pair, send `/new` before choosing a replacement. A standalone
 `#fast` inherits the default template. Unknown tags have no effect. If two
 tags select different pairs, send the request again with one tag.
-Use only worker variable names allowed by Orpheus in `env_from`. Never list bot
-or service credentials. See [run limits and draining](PROCESS.md).
+For `env_from`, add the names to `HARNESS_ENV_ALLOWLIST` on both the
+Orpheus API and worker, then set the values on the worker. For example,
+use `HARNESS_ENV_ALLOWLIST='["REGION"]'` and `REGION=test`. Never list
+bot or service credentials. See [run limits and draining](PROCESS.md#run-limits-and-draining).
 
 ## Sessions and history
 
@@ -89,8 +124,8 @@ rebuilds unsent requests. Retries keep the original body and key.
 
 | When | Next request |
 |---|---|
-| Only permissions or progress messages change and the chat stays in the same workflow | Continue the session. |
-| The session reaches its token limit, or you change `revision`, instructions, profile, template, services or run limits | Start a new session with recent history. |
+| Only access, commentary, triggers, batching, context budget, concurrency or draining changes and the route stays the same | Continue the session. |
+| The session reaches its token limit, or you change `revision`, instructions, profile, template, tag mappings, `group_context`, `env_from`, services, run timeout or session token limit | Start a new session with recent history. |
 | You enable or disable downloads, or change the active file service, file limits or hook timeout | Start a new session with recent history. |
 | You send `/new` or move the chat to another workflow | Start without history. |
 

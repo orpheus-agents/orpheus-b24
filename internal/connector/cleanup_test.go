@@ -17,6 +17,8 @@ func TestCleanupKeepsPendingAndReplyTargets(t *testing.T) {
   (0,'failed',NULL,interval '45 days'),(0,'unknown',NULL,interval '45 days'),
   (0,'discarded',NULL,interval '45 days'),(0,'sent',103,interval '2 days')) AS x(g,s,mid,age)`, c.source, first)
 	must(t, err)
+	_, err = c.DB.Exec(ctx, "UPDATE b24_outbox SET mention_user_id=1, mention_name='Tester' WHERE published_id=101")
+	must(t, err)
 	_, err = c.DB.Exec(ctx, "UPDATE b24_outbox SET previous_seq=(SELECT seq FROM b24_outbox WHERE published_id=102) WHERE status='queued'")
 	must(t, err)
 	c.RetentionDays = 0
@@ -33,6 +35,10 @@ func TestCleanupKeepsPendingAndReplyTargets(t *testing.T) {
 	must(t, c.DB.QueryRow(ctx, "SELECT count(*) FROM b24_outbox WHERE body='text'").Scan(&n))
 	if n != 6 {
 		t.Fatal("lost a protected record", n)
+	}
+	must(t, c.DB.QueryRow(ctx, "SELECT count(*) FROM b24_outbox WHERE published_id=101 AND mention_user_id IS NULL AND mention_name IS NULL").Scan(&n))
+	if n != 1 {
+		t.Fatal("retained expired mention")
 	}
 	must(t, c.update(ctx, first, func(x *change) error {
 		ok, err := x.sentMessage(101)

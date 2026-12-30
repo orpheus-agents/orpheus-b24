@@ -337,6 +337,11 @@ func (x *change) messageUpdate(m api.Message) error {
 	case api.Progress:
 		w := x.c.Routes.Chat(s.Dialog)
 		if w != nil && w.Commentary && s.canReportProgress() && m.ID != s.LastProgress {
+			// Orpheus can promote this same message to an answer. Only the
+			// final group reply can verify and publish its opening mention.
+			if strings.HasPrefix(s.Dialog, "chat") && bitrix24.StartsWithMention(m.Text) {
+				return nil
+			}
 			s.LastProgress = m.ID
 			return x.emit("progress", bitrix24.Format(m.Text), 0)
 		}

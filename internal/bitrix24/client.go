@@ -111,16 +111,37 @@ func (c *Client) reserve(method string) time.Time {
 	return time.Time{}
 }
 
+func waitUntil(ctx context.Context, next time.Time) error {
+	if delay := time.Until(next); delay > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+	return ctx.Err()
+}
+
+// Before a nonblocking send reservation, let the preceding API call's slot
+// expire. Longer portal cooldowns belong to the outbox, outside this wait.
+func (c *Client) waitSendGap(ctx context.Context) error {
+	c.mu.Lock()
+	next := c.next
+	c.mu.Unlock()
+	if time.Until(next) > c.gap {
+		return nil
+	}
+	return waitUntil(ctx, next)
+}
+
 func (c *Client) call(ctx context.Context, method string, args map[string]any, dst any) error {
 	for {
 		next := c.reserve(method)
 		if next.IsZero() {
 			return c.do(ctx, method, args, dst)
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Until(next)):
+		if err := waitUntil(ctx, next); err != nil {
+			return err
 		}
 	}
 }
@@ -290,6 +311,32 @@ type Outgoing struct {
 	DialogID, Text     string
 	ReplyID, CommandID int64
 	TemplateID         string
+}
+
+// Chat.User.list has no pagination. Only positively identified members
+// can receive a mention. A missing member or lookup failure stays plain text.
+func (c *Client) MemberName(ctx context.Context, dialog string, id int64) string {
+	if id <= 0 || id == c.ID || !strings.HasPrefix(dialog, "chat") {
+		return ""
+	}
+	var users []struct {
+		ID                     int64
+		Name, Type             string
+		Active, Bot, Connector bool
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	args := map[string]any{"dialogId": dialog, "limit": 200, "order": map[string]string{"lastSendMessageId": "DESC"}}
+	err := c.call(ctx, "Chat.User.list", args, &users)
+	if c.waitSendGap(ctx) != nil || err != nil {
+		return ""
+	}
+	for _, u := range users {
+		if u.ID == id && u.Active && !u.Bot && !u.Connector && u.Type == "user" {
+			return strings.TrimSpace(u.Name)
+		}
+	}
+	return ""
 }
 
 func UsesCommandAnswer(dialog string, commandID int64) bool {

@@ -31,37 +31,46 @@ func (q *Queries) ClaimDelivery(ctx context.Context, arg ClaimDeliveryParams) (i
 }
 
 const currentDelivery = `-- name: CurrentDelivery :one
-SELECT kind, status FROM b24_outbox WHERE seq=$1
+SELECT kind, status, COALESCE(answer_order,seq)::bigint AS position FROM b24_outbox WHERE seq=$1
 `
 
 type CurrentDeliveryRow struct {
-	Kind   string
-	Status string
+	Kind     string
+	Status   string
+	Position int64
 }
 
 func (q *Queries) CurrentDelivery(ctx context.Context, seq int64) (CurrentDeliveryRow, error) {
 	row := q.db.QueryRow(ctx, currentDelivery, seq)
 	var i CurrentDeliveryRow
-	err := row.Scan(&i.Kind, &i.Status)
+	err := row.Scan(&i.Kind, &i.Status, &i.Position)
 	return i, err
 }
 
 const deferDelivery = `-- name: DeferDelivery :exec
-UPDATE b24_outbox SET due = $2 WHERE seq = $1 AND status = 'queued'
+UPDATE b24_outbox SET due = $2, mention_user_id = $3, mention_name = $4
+WHERE seq = $1 AND status = 'queued'
 `
 
 type DeferDeliveryParams struct {
-	Seq int64
-	Due time.Time
+	Seq           int64
+	Due           time.Time
+	MentionUserID *int64
+	MentionName   *string
 }
 
 func (q *Queries) DeferDelivery(ctx context.Context, arg DeferDeliveryParams) error {
-	_, err := q.db.Exec(ctx, deferDelivery, arg.Seq, arg.Due)
+	_, err := q.db.Exec(ctx, deferDelivery,
+		arg.Seq,
+		arg.Due,
+		arg.MentionUserID,
+		arg.MentionName,
+	)
 	return err
 }
 
 const discardProgress = `-- name: DiscardProgress :execrows
-DELETE FROM b24_outbox
+UPDATE b24_outbox SET status='discarded'
 WHERE source = $1 AND dialog = $2 AND kind = 'progress' AND status = 'queued'
 `
 
@@ -97,8 +106,8 @@ func (q *Queries) DiscardQueue(ctx context.Context, arg DiscardQueueParams) (int
 
 const enqueuePart = `-- name: EnqueuePart :one
 INSERT INTO b24_outbox (source, dialog, generation, kind, body, reply_id, command_id,
-                        requester, previous_seq, turn_no, template_id, agent_message_id)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING seq
+                        requester, previous_seq, turn_no, template_id, agent_message_id, mention_user_id, mention_name)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING seq
 `
 
 type EnqueuePartParams struct {
@@ -114,6 +123,8 @@ type EnqueuePartParams struct {
 	TurnNo         int64
 	TemplateID     *uuid.UUID
 	AgentMessageID *uuid.UUID
+	MentionUserID  *int64
+	MentionName    *string
 }
 
 func (q *Queries) EnqueuePart(ctx context.Context, arg EnqueuePartParams) (int64, error) {
@@ -130,6 +141,8 @@ func (q *Queries) EnqueuePart(ctx context.Context, arg EnqueuePartParams) (int64
 		arg.TurnNo,
 		arg.TemplateID,
 		arg.AgentMessageID,
+		arg.MentionUserID,
+		arg.MentionName,
 	)
 	var seq int64
 	err := row.Scan(&seq)
@@ -165,35 +178,52 @@ func (q *Queries) FinishDelivery(ctx context.Context, arg FinishDeliveryParams) 
 }
 
 const nextDelivery = `-- name: NextDelivery :one
+WITH RECURSIVE candidate AS (
+    SELECT o.seq, o.source, o.dialog, o.generation, o.kind, o.body, o.reply_id, o.command_id, o.requester, o.previous_seq, o.status, o.attempts, o.due, o.published_id, o.created_at, o.turn_no, o.template_id, o.agent_message_id, o.answer_order, o.mention_user_id, o.mention_name
+    FROM b24_outbox o
+    WHERE o.source = $1 AND o.status = 'queued' AND o.due <= now()
+      AND NOT EXISTS (
+          SELECT 1 FROM b24_outbox a WHERE a.source = o.source AND a.dialog = o.dialog
+            AND COALESCE(a.answer_order,a.seq) < COALESCE(o.answer_order,o.seq)
+            AND a.status IN ('queued', 'sending')
+      )
+    ORDER BY COALESCE(o.answer_order,o.seq) LIMIT 1
+), confirmed(previous_seq, answer_order) AS (
+    SELECT p.previous_seq, p.answer_order FROM b24_outbox p
+    JOIN candidate o ON o.previous_seq = p.seq
+    WHERE p.status = 'sent'
+    UNION ALL
+    SELECT p.previous_seq, p.answer_order FROM b24_outbox p
+    JOIN confirmed c ON p.seq = c.previous_seq
+    WHERE c.answer_order IS NOT NULL AND p.status = 'sent'
+)
 SELECT o.seq, o.dialog, o.generation, o.kind, o.body, o.reply_id, o.command_id,
-       o.attempts, o.requester, o.turn_no, COALESCE(o.template_id::text, '')::text AS template_id,
+       o.attempts, o.requester, o.mention_user_id, o.mention_name, o.turn_no, COALESCE(o.template_id::text, '')::text AS template_id,
        (o.previous_seq IS NULL OR EXISTS (
-           SELECT 1 FROM b24_outbox prior WHERE prior.seq = o.previous_seq AND prior.status = 'sent'
+           SELECT 1 FROM confirmed WHERE previous_seq IS NULL OR answer_order IS NULL
        ))::boolean AS ready
-FROM b24_outbox o
-WHERE o.source = $1 AND o.status = 'queued' AND o.due <= now()
-  AND NOT EXISTS (
-      SELECT 1 FROM b24_outbox a WHERE a.source = o.source AND a.dialog = o.dialog
-        AND a.seq < o.seq AND a.status IN ('queued', 'sending')
-  )
-ORDER BY o.seq LIMIT 1
+FROM candidate o
 `
 
 type NextDeliveryRow struct {
-	Seq        int64
-	Dialog     string
-	Generation int64
-	Kind       string
-	Body       string
-	ReplyID    int64
-	CommandID  int64
-	Attempts   int
-	Requester  int64
-	TurnNo     int64
-	TemplateID string
-	Ready      bool
+	Seq           int64
+	Dialog        string
+	Generation    int64
+	Kind          string
+	Body          string
+	ReplyID       int64
+	CommandID     int64
+	Attempts      int
+	Requester     int64
+	MentionUserID *int64
+	MentionName   *string
+	TurnNo        int64
+	TemplateID    string
+	Ready         bool
 }
 
+// A promoted comment can already be visible before the beginning of
+// the answer. Follow its dependencies until a regular receipt or the root.
 func (q *Queries) NextDelivery(ctx context.Context, source string) (NextDeliveryRow, error) {
 	row := q.db.QueryRow(ctx, nextDelivery, source)
 	var i NextDeliveryRow
@@ -207,6 +237,8 @@ func (q *Queries) NextDelivery(ctx context.Context, source string) (NextDelivery
 		&i.CommandID,
 		&i.Attempts,
 		&i.Requester,
+		&i.MentionUserID,
+		&i.MentionName,
 		&i.TurnNo,
 		&i.TemplateID,
 		&i.Ready,
@@ -235,24 +267,26 @@ func (q *Queries) PendingAnswer(ctx context.Context, arg PendingAnswerParams) (b
 }
 
 const progressParts = `-- name: ProgressParts :many
-SELECT seq, body, published_id, status FROM b24_outbox
+SELECT seq, agent_message_id, body, published_id, attempts FROM b24_outbox
 WHERE source=$1 AND dialog=$2 AND generation=$3 AND turn_no=$4
-  AND kind='progress' AND agent_message_id=$5 ORDER BY seq
+  AND kind='progress' AND agent_message_id = ANY($5::uuid[])
+ORDER BY seq
 `
 
 type ProgressPartsParams struct {
-	Source         string
-	Dialog         string
-	Generation     int64
-	TurnNo         int64
-	AgentMessageID *uuid.UUID
+	Source     string
+	Dialog     string
+	Generation int64
+	TurnNo     int64
+	MessageIds []uuid.UUID
 }
 
 type ProgressPartsRow struct {
-	Seq         int64
-	Body        string
-	PublishedID *int64
-	Status      string
+	Seq            int64
+	AgentMessageID *uuid.UUID
+	Body           string
+	PublishedID    *int64
+	Attempts       int
 }
 
 func (q *Queries) ProgressParts(ctx context.Context, arg ProgressPartsParams) ([]ProgressPartsRow, error) {
@@ -261,7 +295,7 @@ func (q *Queries) ProgressParts(ctx context.Context, arg ProgressPartsParams) ([
 		arg.Dialog,
 		arg.Generation,
 		arg.TurnNo,
-		arg.AgentMessageID,
+		arg.MessageIds,
 	)
 	if err != nil {
 		return nil, err
@@ -272,9 +306,10 @@ func (q *Queries) ProgressParts(ctx context.Context, arg ProgressPartsParams) ([
 		var i ProgressPartsRow
 		if err := rows.Scan(
 			&i.Seq,
+			&i.AgentMessageID,
 			&i.Body,
 			&i.PublishedID,
-			&i.Status,
+			&i.Attempts,
 		); err != nil {
 			return nil, err
 		}
@@ -286,13 +321,26 @@ func (q *Queries) ProgressParts(ctx context.Context, arg ProgressPartsParams) ([
 	return items, nil
 }
 
-const promoteParts = `-- name: PromoteParts :exec
-UPDATE b24_outbox SET kind='answer' WHERE seq=ANY($1::bigint[])
+const promotePart = `-- name: PromotePart :one
+UPDATE b24_outbox SET kind='answer', previous_seq=$2,
+    answer_order=nextval(pg_get_serial_sequence('b24_outbox', 'seq')),
+    status=CASE WHEN status='discarded' THEN 'queued' ELSE status END
+WHERE seq=$1 AND kind='progress'
+RETURNING COALESCE(answer_order,seq)::bigint AS position
 `
 
-func (q *Queries) PromoteParts(ctx context.Context, ids []int64) error {
-	_, err := q.db.Exec(ctx, promoteParts, ids)
-	return err
+type PromotePartParams struct {
+	Seq         int64
+	PreviousSeq *int64
+}
+
+// Keep seq stable for an in-flight receipt. Allocate the final position
+// from the same sequence as new parts in this transaction.
+func (q *Queries) PromotePart(ctx context.Context, arg PromotePartParams) (int64, error) {
+	row := q.db.QueryRow(ctx, promotePart, arg.Seq, arg.PreviousSeq)
+	var position int64
+	err := row.Scan(&position)
+	return position, err
 }
 
 const recoverInterrupted = `-- name: RecoverInterrupted :execrows
