@@ -317,6 +317,12 @@ func (c *Connector) recover(ctx context.Context) error {
 			revoked := func(m bitrix24.Input) bool { return c.Routes.Resolve(m.Dialog, m.Author) != w }
 			s.Queue = slices.DeleteFunc(s.Queue, func(r request) bool { return revoked(r.Input) })
 			s.Follow = slices.DeleteFunc(s.Follow, func(f follow) bool { return revoked(f.Request.Input) })
+			// Acknowledgement permits a receipt lookup, never transfer to a different workflow revision.
+			for i := range s.Follow {
+				if s.Follow[i].Version != w.Version {
+					s.Follow[i].ReceiptOnly = true
+				}
+			}
 			if p := s.Pending; p != nil {
 				if err := x.recoverPending(p, w.Version, revoked(p.Request.Input)); err != nil {
 					return err

@@ -90,14 +90,14 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 		canRetry := p.attempt+1 < maxSendAttempts
 		if errors.As(sendErr, &apiErr) {
 			switch {
-			case apiErr.Retry > 0 && canRetry:
+			case apiErr.Retry > 0 && canRetry && (p.msg.TemplateID != "" || apiErr.RateLimited()):
 				delay = max(apiErr.Retry, time.Second<<p.attempt)
 				status = "queued"
 			case apiErr.Code == "MESSAGE_NOT_FOUND" && apiErr.Status == 400 && p.msg.ReplyID > 0 && strings.HasPrefix(p.msg.DialogID, "chat") && canRetry:
 				// The portal rejected the quote. Retry the same part without it.
 				p.msg.ReplyID = 0
 				status = "queued"
-			case apiErr.Status < 500 && apiErr.Status != 408 || apiErr.Retry > 0:
+			case apiErr.Status < 500 && apiErr.Status != 408 || apiErr.RateLimited():
 				status = "failed"
 			}
 		}

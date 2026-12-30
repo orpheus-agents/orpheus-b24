@@ -824,13 +824,14 @@ func TestMissingSessionDuringClarification(t *testing.T) {
 }
 
 func TestReloadInFlightClarification(t *testing.T) {
-	for _, tc := range []string{"stream", "history", "history-retry", "history-slow", "rejected", "revoked"} {
+	for _, tc := range []string{"stream", "history", "history-retry", "history-slow", "rejected", "accepted-rejected", "accepted-delivered", "revoked"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := t.Context()
 			sid, rid, mid := uuid.New(), uuid.New(), uuid.New()
 			var posts, lookups atomic.Int32
 			var postedKey atomic.Value
 			history := strings.HasPrefix(tc, "history")
+			accepted := strings.HasPrefix(tc, "accepted-")
 			var key string
 			c, _ := fixture(t, func(w http.ResponseWriter, r *http.Request) {
 				switch {
@@ -839,8 +840,10 @@ func TestReloadInFlightClarification(t *testing.T) {
 					if posts.Add(1) != 1 {
 						t.Error("reposted the clarification")
 					}
-					// Orpheus accepted the clarification but the response was lost.
 					w.WriteHeader(http.StatusAccepted)
+					if accepted {
+						_ = json.NewEncoder(w).Encode(api.Accepted{SessionID: sid, RunID: rid, MessageID: mid})
+					}
 				case history && r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/history"):
 					if r.URL.Query().Get("message_external_key") != postedKey.Load() || r.URL.Query().Get("run_id") != rid.String() {
 						t.Error("lookup did not use the original clarification identity")
@@ -868,6 +871,13 @@ func TestReloadInFlightClarification(t *testing.T) {
 				must(t, c.step(ctx, first))
 			}
 			must(t, c.update(ctx, first, func(x *change) error {
+				if accepted {
+					if x.s.Pending != nil || len(x.s.Follow) != 1 || x.s.Follow[0].MessageID != mid {
+						t.Fatal("expected an acknowledged clarification")
+					}
+					key = x.s.Follow[0].Op.Key.String()
+					return nil
+				}
 				if x.s.Pending == nil || x.s.Pending.Unsent {
 					t.Fatal("expected an unconfirmed POST")
 				}
@@ -881,7 +891,7 @@ func TestReloadInFlightClarification(t *testing.T) {
 			must(t, c.recover(ctx))
 			if !history {
 				m := api.Message{ID: mid, SessionID: sid, RunID: rid, Role: api.User, ExternalKey: &key, DeliveryStatus: new(api.MessageDeliveryStatusDelivered)}
-				if tc == "rejected" {
+				if tc == "rejected" || tc == "accepted-rejected" {
 					m.DeliveryStatus = new(api.MessageDeliveryStatusRejected)
 					m.Error = &api.Error{Code: "run_finished_before_delivery"}
 				}
@@ -935,7 +945,7 @@ func TestReloadInFlightClarification(t *testing.T) {
 				if tc == "history-retry" && (lookups.Load() != 2 || len(x.s.Queue) != 1 || x.s.Queue[0].Input.ID != 4) {
 					t.Fatal("expected only the receipt lookup to be retried")
 				}
-				if tc == "stream" || history {
+				if tc == "stream" || tc == "accepted-delivered" || history {
 					if len(req.Messages) != 4 || !strings.Contains(req.Messages[1].Text, "clarification") {
 						t.Fatal("missing delivered clarification in restored history")
 					}

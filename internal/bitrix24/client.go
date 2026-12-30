@@ -72,6 +72,11 @@ func (e *Error) queryTimedOut() bool {
 	return e.Status == http.StatusServiceUnavailable && e.Code == "BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION"
 }
 
+// A throttle confirms rejection. Retry-After alone says nothing about delivery.
+func (e *Error) RateLimited() bool {
+	return e.Status == http.StatusTooManyRequests || e.Code == "QUERY_LIMIT_EXCEEDED" || e.Code == "OPERATION_TIME_LIMIT"
+}
+
 var safeCode = regexp.MustCompile("^[A-Za-z0-9_]{1,90}$")
 var ErrUnconfirmed = errors.New("Bitrix24 response unconfirmed")
 var errPageTooLarge = errors.New("Bitrix24 event page exceeds 16 MiB")
@@ -171,14 +176,13 @@ func (c *Client) do(ctx context.Context, method string, args map[string]any, dst
 			e.Code = "HTTP_ERROR"
 		}
 		slowBody := pageTimeout && res.StatusCode == http.StatusServiceUnavailable
-		queryTimeout := slowBody || method == "Event.get" && e.queryTimedOut()
 		switch {
 		case e.Code == "OPERATION_TIME_LIMIT":
 			e.Retry = 5 * time.Minute
-		case res.StatusCode == http.StatusTooManyRequests || e.Code == "QUERY_LIMIT_EXCEEDED":
+		case e.RateLimited():
 			e.Retry = 2 * time.Second
 		}
-		if queryTimeout || e.Retry > 0 {
+		if e.Status == http.StatusServiceUnavailable || e.Retry > 0 {
 			if h := res.Header.Get("Retry-After"); h != "" {
 				if sec, err := strconv.ParseUint(h, 10, 32); err == nil && sec > 0 {
 					e.Retry = time.Duration(sec) * time.Second
@@ -186,9 +190,11 @@ func (c *Client) do(ctx context.Context, method string, args map[string]any, dst
 					e.Retry = time.Until(date)
 				}
 			}
+		}
+		if e.Retry > 0 {
 			c.mu.Lock()
 			until := time.Now().Add(e.Retry)
-			if queryTimeout || e.Code == "OPERATION_TIME_LIMIT" {
+			if !e.RateLimited() || e.Code == "OPERATION_TIME_LIMIT" {
 				if until.After(c.blocked[method]) {
 					c.blocked[method] = until
 				}

@@ -43,6 +43,10 @@ so a longer outage can leave gaps even after polling resumes.
 | `Command.answer` (private commands) | No documented duplicate protection. | Mark the outcome `unknown`. Check the chat before repeating the command. |
 
 Each part has at most three attempts, including retries after rate limits.
+On HTTP 503, a valid `Retry-After` delays the next attempt. The queue keeps
+the delivery ID and retry time across restarts. Without a receipt, the last
+attempt stays `unknown`. Private command answers cannot safely retry a 503
+unless the portal explicitly rejected the request due to a rate limit.
 An interrupted send without a stored UUID or with no attempts left stays
 `unknown`. Check the chat before resending. Later parts wait for a receipt
 and are discarded if the preceding part ends as `failed` or `unknown`.
@@ -54,7 +58,9 @@ After a disconnect, the connector checks the run over REST. A finished run expos
 If the session becomes inaccessible, the connector sends any result confirmed during `/stop` together with saved answer parts. Without a confirmed result, it warns the chat. The next request starts a fresh session with up to 64 history entries or 128 KiB, whichever limit comes first.
 
 If a workflow changes while a clarification is in flight, the connector
-checks delivery for senders who still have access. Once the old run ends,
+checks delivery for senders who still have access, even after HTTP 202.
+It never starts a new task from a rejected clarification under new settings.
+Once the old run ends,
 it looks up any missing receipt using the original idempotency key and the
 standard 30-second client timeout. After a temporary failure, retries start
 after 2 seconds and the delay doubles up to 64 seconds.
@@ -65,7 +71,7 @@ refusal, the replacement session includes only confirmed deliveries.
 - Restored requests and delivered clarifications keep the quoted text, original message ID and author ID. Quotes count toward the history limit. `/new` clears them with the rest of the conversation.
 - The connector combines answer messages in order. An update to the same message replaces that part. The final message appears only once.
 - Delivery receipts and usage can follow the completion event. After a disconnect, the connector reconnects once, then checks the event log. If both fail, it sends the completed answer and checks history for missing receipts. It accounts for late usage when the session resumes.
-- If Orpheus confirms a run finished before receiving a clarification, the connector queues the clarification once, ahead of later requests. A cancelled or failed run never triggers this transfer.
+- Under the same workflow revision, if Orpheus confirms a run finished before receiving a clarification, the connector queues it once, ahead of later requests. A cancelled or failed run never triggers this transfer.
 - If the session disappears during a clarification, the connector keeps the original request and idempotency key until Orpheus confirms or rejects it.
 - If a run finishes before `/stop` takes effect, the connector reads the remaining events and sends the assembled answer once. `/new` drops queued replies in that chat, including `/id` requests made before access was granted. Bitrix24 may still deliver a message already submitted.
 - `/stop` preserves confirmed clarifications. Each history lookup after a stop has a 2-second timeout. If history is unavailable, the connector retries once while idle. It never resubmits withdrawn input.

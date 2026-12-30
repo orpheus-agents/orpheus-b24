@@ -82,6 +82,7 @@ type follow struct {
 	MessageID      uuid.UUID
 	Request        request
 	Op             orpheus.Operation
+	Version        string
 	Delivery       api.MessageDeliveryStatus
 	Reason         string
 	ReceiptOnly    bool
@@ -370,7 +371,7 @@ func (s *state) accept(p *submission, a api.Accepted) {
 	if p.Op.RunID != uuid.Nil {
 		op := p.Op
 		op.Body = nil
-		s.Follow = append(s.Follow, follow{MessageID: a.MessageID, Request: p.Request, Op: op})
+		s.Follow = append(s.Follow, follow{MessageID: a.MessageID, Request: p.Request, Op: op, Version: p.Version})
 		return
 	}
 	s.Session = a.SessionID

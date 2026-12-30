@@ -153,6 +153,42 @@ func TestReplyUsesOriginalChatOnly(t *testing.T) {
 	}
 }
 
+func TestServiceUnavailableRetryAfter(t *testing.T) {
+	for _, header := range []string{"10", time.Now().Add(time.Minute).UTC().Format(http.TimeFormat), "invalid", ""} {
+		t.Run(header, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Retry-After", header)
+				http.Error(w, "maintenance", http.StatusServiceUnavailable)
+			}))
+			defer srv.Close()
+			c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.http.Transport = srv.Client().Transport
+			_, err = c.SendReserved(t.Context(), Outgoing{DialogID: "1", Text: "one"})
+			e, ok := errors.AsType[*Error](err)
+			if !ok || e.Status != http.StatusServiceUnavailable {
+				t.Fatal(err)
+			}
+			switch header {
+			case "10":
+				if e.Retry != 10*time.Second {
+					t.Fatal("ignored delay", e.Retry)
+				}
+			case "", "invalid":
+				if e.Retry != 0 {
+					t.Fatal("unexpected delay", e.Retry)
+				}
+			default:
+				if e.Retry < 30*time.Second || e.Retry > time.Minute {
+					t.Fatal("ignored date", e.Retry)
+				}
+			}
+		})
+	}
+}
+
 func TestMethodCooldown(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "Event.get") {

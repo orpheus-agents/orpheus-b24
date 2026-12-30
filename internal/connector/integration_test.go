@@ -349,14 +349,59 @@ func TestInterruptedGroupCommandChecksAccessAndGeneration(t *testing.T) {
 	}
 }
 
+func TestServiceUnavailableDelivery(t *testing.T) {
+	c, b := fixture(t, nil)
+	ctx := t.Context()
+	must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 2, Events: []bitrix24.Event{event(1, 1, "question")}}))
+	must(t, c.update(ctx, first, func(x *change) error { return x.emit("answer", "hello", 1) }))
+	b.sendErr = &bitrix24.Error{Status: http.StatusServiceUnavailable, Retry: 10 * time.Second}
+	var id string
+	must(t, c.DB.QueryRow(ctx, "SELECT template_id::text FROM b24_outbox").Scan(&id))
+	for attempt := 1; attempt <= maxSendAttempts; attempt++ {
+		start := time.Now()
+		sent, err := c.dispatch(ctx)
+		must(t, err)
+		if !sent || (<-b.sent).TemplateID != id {
+			t.Fatal("lost the original delivery ID")
+		}
+		var status string
+		var due time.Time
+		must(t, c.DB.QueryRow(ctx, "SELECT status,due FROM b24_outbox").Scan(&status, &due))
+		if attempt == maxSendAttempts {
+			if status != "unknown" {
+				t.Fatal("expected an unconfirmed outcome", status)
+			}
+			break
+		}
+		if status != "queued" || due.Before(start.Add(10*time.Second)) {
+			t.Fatal("ignored Retry-After", status, due.Sub(start))
+		}
+		must(t, c.recover(ctx))
+		if sent, err := c.dispatch(ctx); err != nil || sent {
+			t.Fatal("retried early after restart", err)
+		}
+		_, err = c.DB.Exec(ctx, "UPDATE b24_outbox SET due=now()")
+		must(t, err)
+	}
+}
+
 func TestInterruptedPrivateCommand(t *testing.T) {
+	for _, sendErr := range []error{bitrix24.ErrUnconfirmed, &bitrix24.Error{Status: http.StatusServiceUnavailable, Retry: 10 * time.Second}} {
+		t.Run(sendErr.Error(), func(t *testing.T) {
+			testInterruptedPrivateCommand(t, sendErr)
+		})
+	}
+}
+
+func testInterruptedPrivateCommand(t *testing.T, sendErr error) {
+	t.Helper()
 	c, b := fixture(t, nil)
 	ctx := t.Context()
 	m := direct(1, 1)
 	m.Type = bitrix24.Command
 	m.Data = json.RawMessage(strings.Replace(string(m.Data), "{", `{"command":{"id":33,"command":"/help"},`, 1))
 	must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 2, Events: []bitrix24.Event{m}}))
-	b.sendErr = bitrix24.ErrUnconfirmed
+	b.sendErr = sendErr
 	sent, err := c.dispatch(ctx)
 	must(t, err)
 	if !sent || (<-b.sent).TemplateID != "" {
