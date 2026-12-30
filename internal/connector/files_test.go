@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/orpheus-agents/orpheus-b24/internal/bitrix24"
@@ -202,4 +203,43 @@ func TestTooManyFiles(t *testing.T) {
 	if p, msg := s.prepare(w, "test.invalid", testMessages(t)); p != nil || !strings.Contains(msg, "5") {
 		t.Fatal("file count not enforced", msg)
 	}
+}
+
+func TestImportUnavailablePreservesBatchAndQueue(t *testing.T) {
+	c, _ := fixture(t, nil)
+	ctx := t.Context()
+	file := event(2, 1, "photo")
+	file.Data = []byte(strings.Replace(string(file.Data), `"params":[]`, `"params":{"FILE_ID":[58]}`, 1))
+	runningTask(t, c, uuid.New(), uuid.New(), file, event(3, 2, "and this"), event(4, 2, "later"))
+	var p submission
+	must(t, c.update(ctx, first, func(x *change) error {
+		w := c.Routes.Chat("chat7")
+		w.BatchWindow = time.Second
+		x.s.Queue[2].Received += 3000
+		pending, notice := x.s.plan(w, c.Portal, c.messages, true)
+		if pending == nil || notice != "" || pending.Import == nil || len(pending.Request.More) != 1 {
+			t.Fatal("missing import")
+		}
+		x.s.Pending = pending
+		x.s.Queue = x.s.Queue[2:]
+		p = *pending
+		return nil
+	}))
+	must(t, c.importFiles(ctx, first, p, time.Second))
+	must(t, c.recover(ctx))
+	must(t, c.update(ctx, first, func(x *change) error {
+		if !x.s.Queue[0].WaitForEnd || !x.s.Queue[0].contains(3, 2) {
+			t.Fatal("lost batch")
+		}
+		x.s.Status = api.RunStatusCompleted
+		x.s.Run = uuid.Nil
+		return nil
+	}))
+	must(t, c.step(ctx, first))
+	must(t, c.update(ctx, first, func(x *change) error {
+		if x.s.Pending == nil || x.s.Pending.Import != nil || len(x.s.Queue) != 1 || x.s.Queue[0].Input.ID != 4 {
+			t.Fatal("skipped later request")
+		}
+		return nil
+	}))
 }

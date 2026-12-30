@@ -35,3 +35,12 @@ SELECT pg_advisory_xact_lock(hashtextextended(sqlc.arg(workflow_key)::text, 1));
 SELECT count(*) FROM b24_dialogs
 WHERE source=$1 AND state->>'Workflow'=sqlc.arg(workflow)::text
   AND (state ? 'Run' OR state->>'Pending' IS NOT NULL OR state->>'Cancel' IS NOT NULL);
+
+-- name: ImportPending :one
+SELECT EXISTS (
+    SELECT FROM b24_dialogs WHERE source=$1 AND id=$2
+      AND state #>> '{Pending,Op,Key}' = sqlc.arg(operation_key)::text
+      AND state->>'Run' = sqlc.arg(run_id)::text
+      AND state->>'Session' = sqlc.arg(session_id)::text
+      AND state->>'Status' = 'running' AND state->>'Cancel' IS NULL
+);

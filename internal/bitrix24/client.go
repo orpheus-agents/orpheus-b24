@@ -336,3 +336,35 @@ func (c *Client) SendReserved(ctx context.Context, m Outgoing) (int64, error) {
 	}
 	return result.ID, nil
 }
+
+// Download follows only a same-portal HTTPS file URL, with no redirects.
+func (c *Client) Download(ctx context.Context, id, limit int64) ([]byte, error) {
+	if limit <= 0 || limit > 100<<20 || id <= 0 {
+		return nil, ErrUnconfirmed
+	}
+	var file struct{ DownloadURL string }
+	if err := c.call(ctx, "File.download", map[string]any{"fileId": id}, &file); err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(file.DownloadURL)
+	if err != nil || u.Scheme != "https" || u.User != nil || config.NormalizeHost(u) != nil || !strings.EqualFold(u.Host, c.Portal) {
+		return nil, ErrUnconfirmed
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, ErrUnconfirmed
+	}
+	response, err := c.http.Do(req)
+	if err != nil {
+		return nil, ErrUnconfirmed
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK || response.ContentLength > limit {
+		return nil, ErrUnconfirmed
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, ErrUnconfirmed
+	}
+	return data, nil
+}

@@ -19,6 +19,7 @@ import (
 	"github.com/orpheus-agents/orpheus-b24/internal/connector"
 	"github.com/orpheus-agents/orpheus-b24/internal/localize"
 	"github.com/orpheus-agents/orpheus-b24/internal/orpheus"
+	"github.com/orpheus-agents/orpheus-b24/internal/sandbox"
 	"github.com/orpheus-agents/orpheus-b24/migrations"
 )
 
@@ -116,6 +117,10 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	box, err := sandbox.Open()
+	if err != nil {
+		return err
+	}
 	if action == "validate" {
 		if _, err := core.CheckWorkflows(ctx, routes); err != nil {
 			return err
@@ -129,6 +134,7 @@ func run(ctx context.Context, args []string) error {
 	defer db.Close()
 	instance := connector.New(db, core, bot, routes, messages)
 	instance.RetentionDays = days
+	instance.Box = box
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err

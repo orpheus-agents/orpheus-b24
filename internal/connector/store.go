@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/orpheus-agents/orpheus-b24/internal/config"
 	"github.com/orpheus-agents/orpheus-b24/internal/localize"
 	"github.com/orpheus-agents/orpheus-b24/internal/orpheus"
+	"github.com/orpheus-agents/orpheus-b24/internal/sandbox"
 	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
 )
 
@@ -28,6 +30,9 @@ type Transport interface {
 }
 
 type Connector struct {
+	Box           *sandbox.Access
+	Download      sandbox.Download
+	imports       sync.Map // operation UUID to context.CancelFunc
 	ready         atomic.Bool
 	metrics       *metrics
 	DB            *pgxpool.Pool
@@ -45,7 +50,7 @@ type Connector struct {
 func New(db *pgxpool.Pool, core *orpheus.Client, bot *bitrix24.Client, r *config.Routes, messages *localize.Catalog) *Connector {
 	source := fmt.Sprintf("%s/%d", bot.Portal, bot.ID)
 	return &Connector{
-		metrics: newMetrics(), DB: db, Core: core, Bot: bot, BotID: bot.ID, Portal: bot.Portal,
+		Download: bot.Download, metrics: newMetrics(), DB: db, Core: core, Bot: bot, BotID: bot.ID, Portal: bot.Portal,
 		Routes: r, source: source, messages: messages,
 		pageLimit: bitrix24.MaxPageSize, RetentionDays: DefaultRetentionDays,
 	}
@@ -56,6 +61,7 @@ func New(db *pgxpool.Pool, core *orpheus.Client, bot *bitrix24.Client, r *config
 type dialogTx struct {
 	*db.Queries
 	discarded int64
+	interrupt []uuid.UUID
 }
 
 func (c *Connector) transaction(ctx context.Context, fn func(*dialogTx) error) error {
@@ -64,10 +70,18 @@ func (c *Connector) transaction(ctx context.Context, fn func(*dialogTx) error) e
 		tx.Queries = db.New(conn)
 		return fn(&tx)
 	})
-	if err == nil && tx.discarded > 0 {
+	if err != nil {
+		return err
+	}
+	for _, key := range tx.interrupt {
+		if cancel, ok := c.imports.Load(key); ok {
+			cancel.(context.CancelFunc)()
+		}
+	}
+	if tx.discarded > 0 {
 		c.metrics.discarded.Add(float64(tx.discarded))
 	}
-	return err
+	return nil
 }
 
 type change struct {
@@ -284,8 +298,13 @@ func (c *Connector) receive(ctx context.Context, tx *dialogTx, m bitrix24.Input)
 	if err != nil {
 		return err
 	}
+	p := x.s.Pending
 	if err = x.applyInput(m); err != nil {
 		return err
+	}
+	// Interrupt only the discarded import, and only after the whole page commits.
+	if p != nil && p.Import != nil && x.s.Pending != p {
+		tx.interrupt = append(tx.interrupt, p.Op.Key)
 	}
 	return x.save()
 }

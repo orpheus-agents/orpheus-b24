@@ -4,6 +4,7 @@ import os
 import pathlib
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 from files import check_origin, prepare
 
@@ -87,3 +88,24 @@ class HookTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             prepare({"files": []}, self.directory, None)
         self.assertFalse(list(self.directory.iterdir()))
+
+
+class ImportTests(unittest.TestCase):
+    def test_import_needs_complete_payload(self):
+        from files import import_files
+        manifest = dict(files=[dict(message_id=1, file_id=2)], max_file=5, max_batch=5,
+                        batch="470e044e-d4bc-469f-84ad-67d452a85bb8")
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()) as output:
+            data = (4).to_bytes(8, "big") + b"test"
+            path = pathlib.Path(root) / ".orpheus/bitrix24" / manifest["batch"]
+            for broken in (b"", data[:-1], data + b"x", (6).to_bytes(8, "big")):
+                with self.assertRaises(ValueError):
+                    import_files(manifest, root, io.BytesIO(broken))
+                self.assertFalse((path / "manifest.json").exists())
+            with patch("files.publish", side_effect=OSError), self.assertRaises(OSError):
+                import_files(manifest, root, io.BytesIO(data))
+            self.assertEqual(output.getvalue(), "")
+            import_files(manifest, root, io.BytesIO(data))
+            self.assertEqual(output.getvalue(), "OK\n")
+            result = json.loads((path / "manifest.json").read_text())
+            self.assertEqual(pathlib.Path(result[0]["path"]).read_bytes(), b"test")

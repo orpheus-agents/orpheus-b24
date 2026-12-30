@@ -19,6 +19,7 @@ import (
 // per dialog. Input (including /new) can still arrive during any HTTP call.
 func (c *Connector) step(ctx context.Context, id string) error {
 	var do func() error
+	var endImport func()
 	err := c.update(ctx, id, func(x *change) error {
 		s := &x.s
 		x.due = nil
@@ -33,8 +34,19 @@ func (c *Connector) step(ctx context.Context, id string) error {
 		case w.Draining:
 			return nil
 		case s.Pending != nil:
-			s.Pending.Unsent = false
 			p := *s.Pending
+			if p.Import != nil {
+				// Register under the dialog lock so a concurrent reset cannot miss us.
+				work, cancel := context.WithCancel(ctx)
+				c.imports.Store(p.Op.Key, cancel)
+				endImport = func() {
+					c.imports.Delete(p.Op.Key)
+					cancel()
+				}
+				do = func() error { return c.importFiles(work, id, p, time.Duration(w.HookTimeout)*time.Second) }
+				break
+			}
+			s.Pending.Unsent = false
 			do = func() error { return c.submit(ctx, id, p) }
 		case !s.active() && len(s.Follow) > 0:
 			f := s.Follow[0]
@@ -76,7 +88,7 @@ func (c *Connector) step(ctx context.Context, id string) error {
 					return nil
 				}
 			}
-			p, notice := s.prepare(w, c.Portal, c.messages)
+			p, notice := s.plan(w, c.Portal, c.messages, c.Box != nil)
 			if notice != "" || p != nil {
 				take := 1
 				if p != nil {
@@ -98,6 +110,9 @@ func (c *Connector) step(ctx context.Context, id string) error {
 		}
 		return nil
 	})
+	if endImport != nil {
+		defer endImport()
+	}
 	if err != nil || do == nil {
 		return err
 	}

@@ -13,10 +13,12 @@ import (
 	"github.com/orpheus-agents/orpheus-b24/internal/config"
 	"github.com/orpheus-agents/orpheus-b24/internal/localize"
 	"github.com/orpheus-agents/orpheus-b24/internal/orpheus"
+	"github.com/orpheus-agents/orpheus-b24/internal/sandbox"
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
 type request struct {
+	WaitForEnd  bool `json:",omitempty"`
 	Received    int64
 	Context     []record  `json:",omitempty"`
 	More        []request `json:",omitempty"`
@@ -75,6 +77,7 @@ func (s *state) answerText(final *api.Message) string {
 }
 
 type submission struct {
+	Import    *sandbox.Manifest `json:",omitempty"`
 	Op        orpheus.Operation
 	Request   request
 	Version   string
@@ -244,6 +247,9 @@ func (s *state) reusable(w *config.Workflow) bool {
 
 // A nonempty notice rejects the input. A nil submission without a notice waits.
 func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalog) (*submission, string) {
+	return s.plan(w, portal, lang, false)
+}
+func (s *state) plan(w *config.Workflow, portal string, lang *localize.Catalog, canImport bool) (*submission, string) {
 	req := s.batch(w)
 	m := req.Input
 	count := req.fileCount()
@@ -259,7 +265,7 @@ func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalo
 	}
 	reusable := s.reusable(w)
 	if s.active() {
-		if !reusable || s.Status != api.RunStatusRunning || s.Stopped || count > 0 {
+		if !reusable || s.Status != api.RunStatusRunning || s.Stopped || count > 0 && (!canImport || req.WaitForEnd) {
 			return nil, ""
 		}
 	} else if !reusable {
@@ -309,7 +315,11 @@ func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalo
 		return nil, lang.Text("too_large")
 	}
 	op.Body = data
-	return &submission{Unsent: true, Op: op, Request: req, Version: w.Version, Target: target, MaxTokens: w.MaxTokens}, ""
+	p := &submission{Unsent: true, Op: op, Request: req, Version: w.Version, Target: target, MaxTokens: w.MaxTokens}
+	if s.active() && count > 0 {
+		p.Import = &manifest
+	}
+	return p, ""
 }
 
 func sessionConfig(w *config.Workflow, target config.Target) api.ConfigurationInput {

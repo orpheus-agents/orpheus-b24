@@ -91,6 +91,37 @@ func (q *Queries) EnsureDialog(ctx context.Context, arg EnsureDialogParams) erro
 	return err
 }
 
+const importPending = `-- name: ImportPending :one
+SELECT EXISTS (
+    SELECT FROM b24_dialogs WHERE source=$1 AND id=$2
+      AND state #>> '{Pending,Op,Key}' = $3::text
+      AND state->>'Run' = $4::text
+      AND state->>'Session' = $5::text
+      AND state->>'Status' = 'running' AND state->>'Cancel' IS NULL
+)
+`
+
+type ImportPendingParams struct {
+	Source       string
+	ID           string
+	OperationKey string
+	RunID        string
+	SessionID    string
+}
+
+func (q *Queries) ImportPending(ctx context.Context, arg ImportPendingParams) (bool, error) {
+	row := q.db.QueryRow(ctx, importPending,
+		arg.Source,
+		arg.ID,
+		arg.OperationKey,
+		arg.RunID,
+		arg.SessionID,
+	)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const listDialogs = `-- name: ListDialogs :many
 SELECT id FROM b24_dialogs WHERE source = $1 AND id > $2 ORDER BY id LIMIT 256
 `

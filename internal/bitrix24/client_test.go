@@ -655,3 +655,42 @@ func TestOpeningIgnoresMarkdown(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestDownloadUsesOnlyThePortal(t *testing.T) {
+	var link string
+	var hits int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "File.download") {
+			_, _ = fmt.Fprintf(w, `{"result":{"downloadUrl":%q}}`, link)
+			return
+		}
+		hits++
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/ok", 302)
+			return
+		}
+		_, _ = io.WriteString(w, "data")
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL+"/rest/1/test/", "secret", 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.http.Transport = srv.Client().Transport
+	c.gap = 0
+	for _, link = range []string{"http://test.invalid", "https://other.invalid/file", srv.URL + "/redirect"} {
+		if _, err := c.Download(t.Context(), 9, 10); err == nil {
+			t.Fatal(link)
+		}
+	}
+	if hits != 1 {
+		t.Fatal("redirect followed")
+	}
+	link = srv.URL + "/ok"
+	if _, err := c.Download(t.Context(), 9, 3); err == nil {
+		t.Fatal("size not enforced")
+	}
+	if data, err := c.Download(t.Context(), 9, 4); err != nil || string(data) != "data" {
+		t.Fatal(err)
+	}
+}

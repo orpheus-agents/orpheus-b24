@@ -229,3 +229,15 @@ func (c *Client) FindMessage(ctx context.Context, op Operation) (*api.Message, e
 	}
 	return m, nil
 }
+
+func (c *Client) Session(ctx context.Context, id uuid.UUID) (api.Session, error) {
+	var s api.Session
+	res, err := c.api.GetSession(ctx, id)
+	if err := read(res, err, &s, http.StatusOK); err != nil {
+		return s, err
+	}
+	if s.ID != id {
+		return api.Session{}, errResponse
+	}
+	return s, nil
+}

@@ -65,7 +65,7 @@ func (r request) instant() time.Time {
 }
 
 func (r request) deadline(w *config.Workflow) time.Time {
-	if r.Transferred || w.BatchWindow <= 0 {
+	if r.WaitForEnd || r.Transferred || w.BatchWindow <= 0 {
 		return time.Time{}
 	}
 	return r.instant().Add(w.BatchWindow)
@@ -73,13 +73,13 @@ func (r request) deadline(w *config.Workflow) time.Time {
 
 func (s *state) batch(w *config.Workflow) request {
 	r := s.Queue[0]
-	if r.Transferred || len(r.More) > 0 || w.BatchWindow == 0 {
+	if r.WaitForEnd || r.Transferred || len(r.More) > 0 || w.BatchWindow == 0 {
 		return r
 	}
 	end := r.deadline(w)
 	files := len(r.Input.Files)
 	for _, next := range s.Queue[1:] {
-		if next.Transferred || next.instant().After(end) || len(r.More)+1 >= maxMessages {
+		if next.WaitForEnd || next.Transferred || next.instant().After(end) || len(r.More)+1 >= maxMessages {
 			break
 		}
 		files += len(next.Input.Files)
