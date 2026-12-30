@@ -98,6 +98,16 @@ func requireRejectedBaseline(t *testing.T, db *pgxpool.Pool) {
 func TestIncompleteBaseline(t *testing.T) {
 	for _, change := range []string{
 		"DROP INDEX b24_pending",
+		"ALTER TABLE b24_outbox ALTER COLUMN seq DROP DEFAULT",
+		"ALTER TABLE b24_outbox ALTER COLUMN seq SET DEFAULT 1",
+		"ALTER SEQUENCE b24_outbox_seq_seq OWNED BY NONE",
+		"ALTER TABLE b24_outbox ALTER COLUMN status SET DEFAULT 'sent'",
+		"CREATE SEQUENCE other_seq; ALTER TABLE b24_outbox ALTER COLUMN seq SET DEFAULT nextval('other_seq')",
+		"ALTER TABLE b24_outbox ALTER COLUMN status DROP DEFAULT",
+		"ALTER TABLE b24_outbox ALTER COLUMN due DROP DEFAULT",
+		"ALTER TABLE b24_outbox ALTER COLUMN attempts DROP DEFAULT",
+		"ALTER TABLE b24_outbox ALTER COLUMN created_at DROP DEFAULT",
+		"ALTER TABLE b24_sources ALTER COLUMN next_offset DROP DEFAULT",
 		"ALTER TABLE b24_outbox DROP COLUMN template_id",
 		"ALTER TABLE b24_outbox DROP COLUMN turn_no",
 		"ALTER TABLE b24_sources DROP COLUMN next_offset",
@@ -126,6 +136,8 @@ func TestBaselineSearchPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	empty := testPool(t)
+	// First omit the populated schema entirely, then put it after an empty one.
+	requireRejectedBaseline(t, empty)
 	cfg := empty.Config()
 	cfg.ConnConfig.RuntimeParams["search_path"] += "," + db.Config().ConnConfig.RuntimeParams["search_path"]
 	mixed, err := pgxpool.NewWithConfig(ctx, cfg)

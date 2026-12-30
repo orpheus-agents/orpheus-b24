@@ -4,8 +4,12 @@
 -- +goose StatementBegin
 DO $$
 BEGIN
-    IF to_regclass('b24_sources') IS NULL AND to_regclass('b24_dialogs') IS NULL
-       AND to_regclass('b24_outbox') IS NULL THEN
+    -- A dedicated database is fresh only if no schema has connector tables.
+    IF NOT EXISTS (
+        SELECT FROM pg_class
+        WHERE relname IN ('b24_sources', 'b24_dialogs', 'b24_outbox')
+          AND relkind IN ('r', 'p') AND relpersistence <> 't'
+    ) THEN
         RETURN;
     END IF;
 
@@ -37,6 +41,28 @@ BEGIN
                 'b24_pending', 'b24_replies', 'b24_outbox_age', 'b24_outbox_dependency'))
         )
     ) <> 6 THEN
+        RAISE EXCEPTION 'incomplete v0.1.0 connector schema' USING ERRCODE = 'B2401';
+    END IF;
+
+    -- Check the defaults omitted by EnsureSource and EnqueuePart. The
+    -- delivery ID must use the sequence owned by this exact column.
+    IF EXISTS (
+        SELECT FROM (VALUES
+            ('b24_sources'::regclass, 'next_offset', '0'),
+            ('b24_outbox'::regclass, 'seq', format('nextval(%L::regclass)',
+                pg_get_serial_sequence('b24_outbox', 'seq')::regclass::text)),
+            ('b24_outbox'::regclass, 'status', '''queued''::text'),
+            ('b24_outbox'::regclass, 'attempts', '0'),
+            ('b24_outbox'::regclass, 'due', 'now()'),
+            ('b24_outbox'::regclass, 'created_at', 'now()')
+        ) AS required(tbl, col, expected)
+        WHERE NOT EXISTS (
+            SELECT FROM pg_attribute a
+            JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+            WHERE a.attrelid = required.tbl AND a.attname = required.col
+              AND pg_get_expr(d.adbin, d.adrelid) = required.expected
+        )
+    ) THEN
         RAISE EXCEPTION 'incomplete v0.1.0 connector schema' USING ERRCODE = 'B2401';
     END IF;
 END $$;

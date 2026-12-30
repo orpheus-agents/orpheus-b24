@@ -33,12 +33,15 @@ migration drops all three connector tables and their data.**
 If `migrate up` reports `incomplete v0.1.0 connector schema`, check
 `SHOW search_path` and `SELECT current_schema()`. Put the schema containing
 all three connector tables first on the search path for both migration
-and runtime connections. The upgrade rejects tables in later schemas to
-avoid hiding the saved offset and pending deliveries behind empty tables.
+and runtime connections. The migration checks the entire database before
+creating tables, even when the previous schema is absent from the search path.
 
-Compare the tables, columns and six secondary indexes with the
+Compare tables, column defaults and indexes with the
 [v0.1.0 schema](../migrations/testdata/v0.1.0.sql).
 Recover missing tables or columns and their data from a backup.
+Restore any missing defaults. The default for `b24_outbox.seq` must call
+`nextval` on the sequence owned by that column. Check its current value
+against existing delivery IDs before resuming writes.
 For a missing index, use its original
 definition with `CREATE INDEX CONCURRENTLY`. For an invalid index, use
 `REINDEX INDEX CONCURRENTLY`. Run each repair outside a transaction,

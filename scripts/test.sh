@@ -10,7 +10,8 @@ for i in $(seq 1 30); do
   if [ "$i" = 30 ]; then echo "Test database failed to start" >&2; exit 1; fi
   sleep 1
 done
+# Baseline detection spans all schemas. Only one test package may own the database at a time.
 "$@" run --rm -T --no-deps \
   -e TEST_DATABASE_URL="postgres://postgres:local-test-only@$name/b24_test?sslmode=disable" \
-  tools go test -race -count=1 -timeout 90s ./...
+  tools go test -p 1 -race -count=1 -timeout 90s ./...
 "$@" run --rm -T --no-deps tools python3 -IB -m unittest discover -s internal/sandbox
