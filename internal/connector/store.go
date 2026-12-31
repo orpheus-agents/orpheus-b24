@@ -37,6 +37,7 @@ type Connector struct {
 	polledThrough atomic.Int64 // Inclusive event time covered by committed pages, in Unix nanoseconds.
 	metrics       *metrics
 	DB            *pgxpool.Pool
+	ownership     *pgxpool.Conn
 	Core          *orpheus.Client
 	Bot           Transport
 	BotID         int64

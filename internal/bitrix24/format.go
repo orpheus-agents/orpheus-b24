@@ -29,17 +29,26 @@ func StartsWithMention(raw string) bool {
 	return address.MatchString(raw)
 }
 
-func SplitAddress(raw, formatted string) (int64, string, string) {
+// FormatAddressed preserves the exact display name and its separator.
+func FormatAddressed(raw string) (int64, string, string) {
 	m := address.FindStringSubmatch(raw)
 	if m == nil {
-		return 0, "", formatted
+		return 0, "", Format(raw)
 	}
-	rest, ok := strings.CutPrefix(formatted, neutralize(m[0]))
 	id, err := strconv.ParseInt(m[1], 10, 64)
-	if !ok || err != nil {
-		return 0, "", formatted
+	if err != nil {
+		return 0, "", Format(raw)
 	}
-	return id, m[2], m[2] + rest
+	rest := raw[len(m[0]):]
+	body := strings.TrimLeft(rest, " \t\r\n")
+	separator := rest[:len(rest)-len(body)]
+	if utf8.RuneCountInString(raw) <= messageLimit {
+		rendered := separator + Format(body)
+		if utf8.RuneCountInString(m[0])+utf8.RuneCountInString(rendered) <= messageLimit {
+			return id, m[2], m[2] + rendered
+		}
+	}
+	return id, m[2], m[2] + neutralize(rest)
 }
 
 func userTag(id int64, name string) string {

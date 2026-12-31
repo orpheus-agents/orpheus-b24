@@ -69,6 +69,22 @@ for i in $(seq 1 22); do
     done
     docker exec "$prefix-app" /orpheus-b24 healthcheck
     sed -e 's/id: assistant/id: second/' -e 's/bot_id: 456/bot_id: 457/' -e 's/B24_BOT_TOKEN/SECOND_TOKEN/' "$tmp/assistant.md" > "$tmp/workflows/second.md"
+    # A competing owner must not take the existing bot offline on reload.
+    docker exec -d -e PGAPPNAME=second-owner "$prefix-db" psql -U postgres -c \
+      "SELECT pg_advisory_lock(hashtextextended('fixture:8443/457',0)); SELECT pg_sleep(60)"
+    for attempt in $(seq 1 10); do
+      if [ "$(docker exec "$prefix-db" psql -U postgres -Atc "SELECT count(*) FROM pg_locks JOIN pg_stat_activity USING(pid) WHERE application_name='second-owner' AND locktype='advisory' AND granted")" = 1 ]; then break; fi
+      test "$attempt" -lt 10 || exit 1
+      sleep 1
+    done
+    docker kill --signal=HUP "$prefix-app" >/dev/null
+    for attempt in $(seq 1 12); do
+      if docker logs "$prefix-app" 2>&1 | grep -q 'another process owns this bot'; then break; fi
+      test "$attempt" -lt 12 || { docker logs "$prefix-app"; exit 1; }
+      sleep 1
+    done
+    docker exec "$prefix-app" /orpheus-b24 healthcheck
+    docker exec "$prefix-db" psql -U postgres -Atc "SELECT pg_terminate_backend(pid,5000) FROM pg_stat_activity WHERE application_name='second-owner'" | grep -qx t
     docker kill --signal=HUP "$prefix-app" >/dev/null
     for attempt in $(seq 1 15); do
       if [ "$(docker exec "$prefix-db" psql -U postgres -Atc "SELECT count(*) FROM b24_sources WHERE last_poll IS NOT NULL")" = 2 ]; then break; fi

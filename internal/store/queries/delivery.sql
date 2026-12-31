@@ -70,10 +70,16 @@ UPDATE b24_outbox SET status = $2, published_id = NULLIF(sqlc.arg(message_id)::b
     due = $3, reply_id = $4
 WHERE seq = $1 AND status = 'sending';
 
+-- name: RequeueRejectedPromotion :exec
+-- The progress attempt was rejected after promotion. Keep the final
+-- answer's position and dependencies but give it a fresh delivery.
+UPDATE b24_outbox SET status='queued', attempts=0, template_id=$2, due=now()
+WHERE seq=$1 AND status='sending' AND kind='answer';
+
 -- name: ProgressParts :many
 SELECT seq, agent_message_id, body, published_id, attempts FROM b24_outbox
 WHERE source=$1 AND dialog=$2 AND generation=$3 AND turn_no=$4
-  AND kind='progress' AND agent_message_id = ANY(sqlc.arg(message_ids)::uuid[])
+  AND kind='progress' AND status <> 'failed' AND agent_message_id = ANY(sqlc.arg(message_ids)::uuid[])
 ORDER BY seq;
 
 -- name: PromotePart :one

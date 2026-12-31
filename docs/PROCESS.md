@@ -22,8 +22,17 @@ For each bot, the public Go client checks each distinct profile and template pai
 `validate` checks the Orpheus catalog once and verifies the bot and its polling
 mode. `serve` retries temporary catalog and bot failures every five seconds,
 respecting longer portal cooldowns. Invalid settings stop startup.
-One process holds a PostgreSQL session lock per bot.
-Use a direct connection or session pooling and allow one connection per bot plus at least one for normal work.
+
+Use a direct PostgreSQL connection or session pooling. Allow one connection
+per bot plus at least one for normal work. During reload, count both current
+and newly added bots. The process reserves new locks before stopping any
+poller. If a lock is taken or the pool is too small, the old bots keep running.
+
+[Bitrix24 Cloud](https://apidocs.bitrix24.com/settings/performance/limits.html)
+counts requests by portal and source IP. In one process, bots on the same
+portal share a 500 ms gap and pause together after a rate limit, including
+during reload. A method resource limit pauses only that method on the
+affected webhook. Other portals keep their own quota.
 
 ## Health and metrics
 

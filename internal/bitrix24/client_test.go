@@ -197,6 +197,50 @@ func TestServiceUnavailableRetryAfter(t *testing.T) {
 	}
 }
 
+func TestPortalLimits(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "90")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if strings.Contains(r.URL.Path, "/first/") {
+			_, _ = io.WriteString(w, `{"error":"OPERATION_TIME_LIMIT"}`)
+		} else {
+			_, _ = io.WriteString(w, `{"error":"QUERY_LIMIT_EXCEEDED"}`)
+		}
+	}))
+	defer srv.Close()
+	portals := Portals{}
+	client := func(host, hook string, id int64) *Client {
+		c, err := portals.New(host+"/rest/1/"+hook+"/", "test", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.http.Transport = srv.Client().Transport
+		return c
+	}
+	a := client(srv.URL, "first", 1)
+	b := client(srv.URL, "second", 2)
+	other := client("https://other.invalid", "first", 3)
+	msg := Outgoing{DialogID: "1", Text: "ready"}
+	a.gap = time.Minute
+	if !a.ReserveSend(msg).IsZero() || time.Until(b.reserve("Event.get")) < 50*time.Second || !other.ReserveSend(msg).IsZero() {
+		t.Fatal("request gap must cover exactly one portal")
+	}
+	a.next, a.gap, other.gap, other.next = time.Time{}, 0, 0, time.Time{}
+	if _, err := a.SendReserved(t.Context(), msg); err == nil {
+		t.Fatal("expected a method cooldown")
+	}
+	same := client(srv.URL, "first", 4)
+	if time.Until(same.ReserveSend(msg)) < time.Minute || !a.reserve("Event.get").IsZero() || !b.ReserveSend(msg).IsZero() {
+		t.Fatal("method cooldown must cover only the same webhook and method")
+	}
+	if _, err := b.SendReserved(t.Context(), msg); err == nil {
+		t.Fatal("expected a portal cooldown")
+	}
+	if time.Until(a.reserve("Event.get")) < time.Minute || !other.reserve("Event.get").IsZero() {
+		t.Fatal("request cooldown must cover exactly one portal")
+	}
+}
+
 func TestMethodCooldown(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "Event.get") {
@@ -786,7 +830,7 @@ func TestMemberLookupLeavesSendSlot(t *testing.T) {
 }
 
 func TestSendGapSkipsCooldownAndHonorsCancellation(t *testing.T) {
-	c := &Client{gap: time.Second, next: time.Now().Add(time.Minute)}
+	c := &Client{portalLimits: &portalLimits{gap: time.Second, next: time.Now().Add(time.Minute)}}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if err := c.waitSendGap(ctx); err != nil || time.Until(c.ReserveSend(Outgoing{})) < 30*time.Second {

@@ -34,6 +34,15 @@ type fakeBot struct {
 	sendErr    error
 }
 
+func runSingle(ctx context.Context, c *Connector) error {
+	locks := Ownership{}
+	defer locks.Close()
+	if err := locks.Reserve(ctx, []*Connector{c}); err != nil {
+		return err
+	}
+	return c.Run(ctx)
+}
+
 func (c *Connector) ingest(ctx context.Context, offset int64, p bitrix24.Page) error {
 	return c.savePage(ctx, offset, p, time.Now())
 }
@@ -580,7 +589,7 @@ func TestServiceLoop(t *testing.T) {
 	defer cancel()
 	ch := make(chan error, 1)
 
-	go func() { ch <- c.Run(ctx) }()
+	go func() { ch <- runSingle(ctx, c) }()
 	select {
 	case <-ctx.Done():
 		t.Fatal("no reply")

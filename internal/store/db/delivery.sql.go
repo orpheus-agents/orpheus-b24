@@ -269,7 +269,7 @@ func (q *Queries) PendingAnswer(ctx context.Context, arg PendingAnswerParams) (b
 const progressParts = `-- name: ProgressParts :many
 SELECT seq, agent_message_id, body, published_id, attempts FROM b24_outbox
 WHERE source=$1 AND dialog=$2 AND generation=$3 AND turn_no=$4
-  AND kind='progress' AND agent_message_id = ANY($5::uuid[])
+  AND kind='progress' AND status <> 'failed' AND agent_message_id = ANY($5::uuid[])
 ORDER BY seq
 `
 
@@ -361,6 +361,23 @@ func (q *Queries) RecoverInterrupted(ctx context.Context, arg RecoverInterrupted
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const requeueRejectedPromotion = `-- name: RequeueRejectedPromotion :exec
+UPDATE b24_outbox SET status='queued', attempts=0, template_id=$2, due=now()
+WHERE seq=$1 AND status='sending' AND kind='answer'
+`
+
+type RequeueRejectedPromotionParams struct {
+	Seq        int64
+	TemplateID *uuid.UUID
+}
+
+// The progress attempt was rejected after promotion. Keep the final
+// answer's position and dependencies but give it a fresh delivery.
+func (q *Queries) RequeueRejectedPromotion(ctx context.Context, arg RequeueRejectedPromotionParams) error {
+	_, err := q.db.Exec(ctx, requeueRejectedPromotion, arg.Seq, arg.TemplateID)
+	return err
 }
 
 const sentMessage = `-- name: SentMessage :one

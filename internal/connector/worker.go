@@ -399,14 +399,15 @@ func (x *change) complete(r api.Run) error {
 		if text == "" {
 			return nil
 		}
-		text = bitrix24.Format(text)
 		if group && part.PreviousSeq == nil && r.Status == api.RunStatusCompleted {
-			id, label, plain := bitrix24.SplitAddress(raw, text)
+			id, label, plain := bitrix24.FormatAddressed(text)
 			text = plain
 			if id > 0 && s.knowsAuthor(r, id, label) {
 				part.MentionUserID = &id
 				part.MentionName = &label
 			}
+		} else {
+			text = bitrix24.Format(text)
 		}
 		return x.enqueue(text, &part)
 	}

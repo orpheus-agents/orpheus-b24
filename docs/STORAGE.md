@@ -84,7 +84,9 @@ for the portal rate limit does not count as a send attempt.
 A slow database write retries the receipt without sending the message again.
 Each retry checks whether the comment has since become a final answer.
 When a progress update becomes a final answer with identical ID and text,
-the connector keeps the original delivery ID, attempts and retry time.
+the connector reuses confirmed deliveries and keeps the delivery ID,
+attempts and retry time for pending or uncertain sends. If Bitrix24
+explicitly rejected the comment, the final answer gets a fresh delivery.
 History and retries follow the final answer order. The connector leaves
 published comments in place and never posts them twice.
 A failed run still delivers the available answer.

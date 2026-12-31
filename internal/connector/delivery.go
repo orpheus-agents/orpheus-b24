@@ -139,9 +139,13 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 				return nil
 			}
 			// A promotion can commit between a rollback and this retry.
+			if p.Kind == "progress" && current.Kind == "answer" && sendStatus == "failed" && p.Generation == x.s.Generation {
+				return x.tx.RequeueRejectedPromotion(ack, db.RequeueRejectedPromotionParams{Seq: p.Seq, TemplateID: new(uuid.New())})
+			}
 			status := sendStatus
-			p.Kind = current.Kind
-			if status == "queued" && stale(p, &x.s) {
+			claimed := p
+			claimed.Kind = current.Kind
+			if status == "queued" && stale(claimed, &x.s) {
 				status = "discarded"
 			}
 			n, err := x.tx.FinishDelivery(ack, db.FinishDeliveryParams{
@@ -153,7 +157,7 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 			if status == "discarded" {
 				x.tx.discarded += n
 			}
-			if p.Kind == "answer" && status == "sent" && x.s.Generation == p.Generation {
+			if current.Kind == "answer" && status == "sent" && x.s.Generation == p.Generation {
 				x.s.remember(record{Role: "previous_agent_answer", Text: msg.Text, ID: mid, Turn: p.TurnNo, AnswerOrder: current.Position})
 			}
 			return nil

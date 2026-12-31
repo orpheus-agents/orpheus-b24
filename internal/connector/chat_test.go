@@ -248,7 +248,7 @@ func TestLiveStreamAllowsSecondAuthor(t *testing.T) {
 	})
 	b.page = bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{event(1, 1, "begin"), event(2, 2, "more")}}
 	done := make(chan error, 1)
-	go func() { done <- c.Run(ctx) }()
+	go func() { done <- runSingle(ctx, c) }()
 	defer func() { cancel(); <-done }()
 	select {
 	case <-ctx.Done():

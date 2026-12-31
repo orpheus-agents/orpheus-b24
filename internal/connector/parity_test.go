@@ -238,6 +238,58 @@ func TestPromotedProgressKeepsPartDependency(t *testing.T) {
 	}
 }
 
+func TestRejectedProgressBecomesAnswer(t *testing.T) {
+	for _, stage := range []string{"before", "during"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := t.Context()
+			c, b := fixture(t, nil)
+			c.Routes.ByID["support"].Commentary = true
+			sid, rid := uuid.New(), uuid.New()
+			runningTask(t, c, sid, rid)
+			m := api.Message{ID: uuid.New(), SessionID: sid, RunID: rid, Role: api.Assistant, Kind: new(api.Progress), Text: "first"}
+			must(t, c.update(ctx, first, func(x *change) error { return x.messageUpdate(m) }))
+			complete := func() error {
+				m.Kind = new(api.Answer)
+				return c.update(ctx, first, func(x *change) error {
+					x.s.addAnswer(m)
+					return x.complete(api.Run{ID: rid, SessionID: sid, Status: api.RunStatusCompleted, FinalMessage: &api.Message{ID: uuid.New(), Text: "last"}})
+				})
+			}
+			b.sendErr = &bitrix24.Error{Status: 400}
+			if stage == "during" {
+				c.Bot = &progressBot{b, complete}
+			}
+			sent, err := c.dispatch(ctx)
+			must(t, err)
+			if !sent {
+				t.Fatal("no progress attempt")
+			}
+			original := <-b.sent
+			c.Bot, b.sendErr = b, nil
+			if stage == "before" {
+				must(t, complete())
+			}
+			must(t, c.recover(ctx))
+			var parts []string
+			for range 3 {
+				sent, err := c.dispatch(ctx)
+				must(t, err)
+				if !sent {
+					break
+				}
+				got := <-b.sent
+				if got.TemplateID == original.TemplateID || got.TemplateID == "" {
+					t.Fatal("reused a rejected progress delivery")
+				}
+				parts = append(parts, got.Text)
+			}
+			if strings.Join(parts, "\n\n") != "first\n\nlast" {
+				t.Fatal("lost or repeated part of the final answer", parts)
+			}
+		})
+	}
+}
+
 func TestProgressBecomesSecondAnswer(t *testing.T) {
 	for _, stage := range []string{"sent", "failed", "retry", "sending"} {
 		t.Run(stage, func(t *testing.T) {
@@ -283,7 +335,11 @@ func TestProgressBecomesSecondAnswer(t *testing.T) {
 			if !sent {
 				t.Fatal("first answer depended on second")
 			}
-			if got := <-b.sent; got.Text != "first" || got.ReplyID != 1 {
+			want := "first"
+			if stage == "failed" {
+				want += "\n\nsecond"
+			}
+			if got := <-b.sent; got.Text != want || got.ReplyID != 1 || got.TemplateID == template {
 				t.Fatal("wrong first answer", got)
 			}
 			if stage == "retry" || stage == "sending" {
@@ -301,7 +357,7 @@ func TestProgressBecomesSecondAnswer(t *testing.T) {
 			}
 			must(t, c.update(ctx, first, func(x *change) error {
 				h := x.s.History
-				if len(h) < 2 || h[1].Text != "first" || stage != "failed" && (len(h) != 3 || h[2].Text != "second") {
+				if len(h) < 2 || h[1].Text != want || stage != "failed" && (len(h) != 3 || h[2].Text != "second") {
 					t.Fatal("wrong answer order", h)
 				}
 				return nil
@@ -1488,6 +1544,26 @@ func TestPersonalMention(t *testing.T) {
 				t.Errorf("%q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestMentionNamePreservesMarkdownPunctuation(t *testing.T) {
+	ctx := t.Context()
+	c, b := fixture(t, nil)
+	const name = "Tester _Support_"
+	const tag = "[USER=1]" + name + "[/USER]"
+	must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 2, Events: []bitrix24.Event{groupPost(1, 1, name, "[USER=42]Bot[/USER] question")}}))
+	b.memberName = func(string, int64) string { return name }
+	for _, suffix := range []string{", ", " ", "\n\n"} {
+		must(t, c.update(ctx, first, func(x *change) error {
+			x.s.History = []record{{Author: 1, Name: name, Role: "previous_request"}}
+			return x.complete(api.Run{Status: api.RunStatusCompleted, FinalMessage: &api.Message{Text: tag + suffix + "**ready**"}})
+		}))
+		sent, err := c.dispatch(ctx)
+		must(t, err)
+		if !sent || (<-b.sent).Text != tag+suffix+"[b]ready[/b]" {
+			t.Errorf("lost recipient name or formatting after %q", suffix)
+		}
 	}
 }
 

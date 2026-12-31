@@ -42,7 +42,8 @@ Each bot routes a chat to one workflow. Give every workflow a unique ID.
 For a second bot set a different `bot_id` and `token_env`. Use a separate
 `webhook_env` for another portal. Pass those variables to the container.
 Keep credentials and bot-specific file services separate. The same chat ID
-on another bot has its own queue, session and history.
+on another bot has its own queue, session and history. Bots on the same
+portal [share the request rate limit](PROCESS.md#startup).
 
 Compose only forwards the default variables. For example, put the second
 token in `.env` and add this mapping to `compose.override.yaml` before

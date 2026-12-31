@@ -118,15 +118,13 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	portals := bitrix24.Portals{}
 	build := func(groups []*config.Routes, db *pgxpool.Pool) ([]*connector.Connector, error) {
-		if db != nil && len(groups) >= int(db.Config().MaxConns) {
-			return nil, errors.New("need one database connection per bot plus at least one for work")
-		}
 		var bots []*connector.Connector
 		seen := map[string]bool{}
 		for _, routes := range groups {
 			b := routes.Bot
-			bot, err := bitrix24.New(os.Getenv(b.WebhookEnv), os.Getenv(b.TokenEnv), b.ID)
+			bot, err := portals.New(os.Getenv(b.WebhookEnv), os.Getenv(b.TokenEnv), b.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -236,9 +234,13 @@ func validate(ctx context.Context, bots []*connector.Connector) error {
 	return nil
 }
 
-// Validate every replacement first. Stop and join all pollers before acquiring
-// the same bot locks with the new routes. Never overlap two Event.get loops.
+// Validate the replacement and reserve new bots before stopping any pollers.
 func serve(ctx context.Context, bots []*connector.Connector, reload <-chan os.Signal, load func() ([]*connector.Connector, error), publish func([]*connector.Connector)) error {
+	locks := connector.Ownership{}
+	defer locks.Close()
+	if err := locks.Reserve(ctx, bots); err != nil {
+		return err
+	}
 	for {
 		parent, stop := context.WithCancel(ctx)
 		group, running := errgroup.WithContext(parent)
@@ -254,6 +256,9 @@ func serve(ctx context.Context, bots []*connector.Connector, reload <-chan os.Si
 				if err == nil {
 					validation, cancel := context.WithTimeout(running, time.Minute)
 					err = validate(validation, candidate)
+					if err == nil {
+						err = locks.Reserve(validation, candidate)
+					}
 					cancel()
 				}
 				if err != nil {
@@ -268,6 +273,7 @@ func serve(ctx context.Context, bots []*connector.Connector, reload <-chan os.Si
 			return err
 		}
 		bots = next
+		locks.Retain(bots)
 		publish(bots)
 		slog.Info("reloaded workflows", "bots", len(bots))
 	}

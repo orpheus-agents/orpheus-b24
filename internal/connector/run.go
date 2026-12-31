@@ -8,9 +8,74 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/orpheus-agents/orpheus-b24/internal/bitrix24"
 	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
 )
+
+// Ownership outlives the pollers. Only the supervisor changes the set.
+type Ownership map[string]*pgxpool.Conn
+
+// Reserve keeps existing locks and rolls back only new acquisitions on error.
+func (locks Ownership) Reserve(ctx context.Context, bots []*Connector) error {
+	added := Ownership{}
+	defer added.Close()
+	for _, bot := range bots {
+		if lock := locks[bot.source]; lock != nil {
+			bot.ownership = lock
+			continue
+		}
+		if len(locks)+len(added)+1 >= int(bot.DB.Config().MaxConns) {
+			return errors.New("need one connection per current and added bot plus one for work")
+		}
+		lock, err := bot.DB.Acquire(ctx)
+		if err != nil {
+			return errors.New("cannot reserve bot connection")
+		}
+		added[bot.source] = lock
+		held, err := db.New(lock).TryLockBot(ctx, bot.source)
+		if err != nil {
+			return errors.New("cannot acquire bot lock")
+		}
+		if !held {
+			return errors.New("another process owns this bot")
+		}
+		bot.ownership = lock
+	}
+	for source, lock := range added {
+		locks[source] = lock
+		delete(added, source)
+	}
+	return nil
+}
+
+// Release removed bots only after their workers have joined.
+func (locks Ownership) Retain(bots []*Connector) {
+	keep := make(map[string]bool, len(bots))
+	for _, bot := range bots {
+		keep[bot.source] = true
+	}
+	for source, lock := range locks {
+		if !keep[source] {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = lock.Hijack().Close(closeCtx)
+			cancel()
+			delete(locks, source)
+		}
+	}
+}
+
+func (locks Ownership) Close() { locks.Retain(nil) }
+
+func (c *Connector) checkOwnership(ctx context.Context) error {
+	// Cancelling a ping in flight can close a retained connection.
+	probe, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer stop()
+	if c.ownership == nil || c.ownership.Conn().Ping(probe) != nil {
+		return errors.New("lost database ownership")
+	}
+	return nil
+}
 
 func (c *Connector) Run(parent context.Context) error {
 	ctx, cancel := context.WithCancelCause(parent)
@@ -32,24 +97,10 @@ func (c *Connector) Run(parent context.Context) error {
 	if err := c.waitForBot(ctx, 5*time.Second); err != nil {
 		return err
 	}
-	lock, err := c.DB.Acquire(ctx)
-	if err != nil {
+	if err := c.checkOwnership(ctx); err != nil {
 		return err
 	}
-	defer func() {
-		conn := lock.Hijack()
-		closeCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
-		defer stop()
-		_ = conn.Close(closeCtx)
-	}()
-	held, err := db.New(lock).TryLockBot(ctx, c.source)
-	if err != nil {
-		return err
-	}
-	if !held {
-		return errors.New("another process owns this bot")
-	}
-	if err = c.recover(ctx); err != nil {
+	if err := c.recover(ctx); err != nil {
 		return err
 	}
 	var workers sync.WaitGroup
@@ -57,11 +108,8 @@ func (c *Connector) Run(parent context.Context) error {
 	defer func() { c.ready.Store(false); cancel(nil); workers.Wait() }()
 	workers.Go(func() {
 		for pause(ctx, time.Second) {
-			probe, stop := context.WithTimeout(ctx, 2*time.Second)
-			err := lock.Conn().Ping(probe)
-			stop()
-			if err != nil {
-				cancel(errors.New("lost database ownership"))
+			if err := c.checkOwnership(ctx); err != nil {
+				cancel(err)
 				return
 			}
 		}

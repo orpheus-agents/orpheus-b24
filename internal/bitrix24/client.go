@@ -27,24 +27,39 @@ type Client struct {
 	ID          int64
 	Portal      string
 	http        *http.Client
-	mu          sync.Mutex
-	next        time.Time
-	blocked     map[string]time.Time
-	gap         time.Duration
+	*portalLimits
+}
+
+// Portals creates clients on the configuration goroutine. Keep the same
+// registry on reload so validation and live polling use the same quota.
+type Portals map[string]*portalLimits
+
+type portalLimits struct {
+	mu      sync.Mutex
+	next    time.Time
+	gap     time.Duration
+	blocked map[string]time.Time
 }
 
 var webhookPath = regexp.MustCompile("^/rest/[0-9]+/[a-zA-Z0-9_-]+/?$")
 
 func New(webhook, token string, id int64) (*Client, error) {
+	return Portals{}.New(webhook, token, id)
+}
+
+func (portals Portals) New(webhook, token string, id int64) (*Client, error) {
 	u, e := url.Parse(webhook)
 	if e != nil || u.Scheme != "https" || config.NormalizeHost(u) != nil || u.User != nil || u.RawQuery != "" || u.RawPath != "" || strings.Contains(u.EscapedPath(), "%") || !webhookPath.MatchString(u.Path) || strings.TrimSpace(token) == "" || id <= 0 || u.ForceQuery || strings.Contains(webhook, "#") {
 		return nil, errors.New("invalid Bitrix24 webhook, token or bot ID")
 	}
+	u.Host = strings.ToLower(u.Host)
+	if portals[u.Host] == nil {
+		portals[u.Host] = &portalLimits{gap: 500 * time.Millisecond, blocked: make(map[string]time.Time)}
+	}
 	return &Client{
 		BotType: "bot", base: strings.TrimRight(u.String(), "/") + "/imbot.v2.",
-		token: token, ID: id, Portal: strings.ToLower(u.Host), gap: 500 * time.Millisecond,
-		blocked: make(map[string]time.Time),
-		http:    &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		token: token, ID: id, Portal: u.Host, portalLimits: portals[u.Host],
+		http: &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
 }
 
@@ -101,7 +116,7 @@ func (c *Client) reserve(method string) time.Time {
 	defer c.mu.Unlock()
 	now := time.Now()
 	next := c.next
-	if until := c.blocked[method]; until.After(next) {
+	if until := c.blocked[c.base+method]; until.After(next) {
 		next = until
 	}
 	if now.Before(next) {
@@ -219,8 +234,8 @@ func (c *Client) do(ctx context.Context, method string, args map[string]any, dst
 			c.mu.Lock()
 			until := time.Now().Add(e.Retry)
 			if !e.RateLimited() || e.Code == "OPERATION_TIME_LIMIT" {
-				if until.After(c.blocked[method]) {
-					c.blocked[method] = until
+				if key := c.base + method; until.After(c.blocked[key]) {
+					c.blocked[key] = until
 				}
 			} else if until.After(c.next) {
 				c.next = until
