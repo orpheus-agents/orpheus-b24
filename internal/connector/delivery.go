@@ -246,5 +246,9 @@ func (x *change) promote(part *db.EnqueuePartParams, flush func(string) error) e
 			}
 		}
 	}
+	if part.PreviousSeq == nil {
+		// No matching receipt. The caller can send the original reply intact.
+		return nil
+	}
 	return flush(strings.Join(remaining, "\n\n"))
 }

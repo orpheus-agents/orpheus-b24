@@ -199,6 +199,12 @@ func TestServiceUnavailableRetryAfter(t *testing.T) {
 
 func TestPortalLimits(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "Event.get") {
+			w.Header().Set("Retry-After", "240")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":"BITRIX_REST_V3_EXCEPTION_RATELIMITEXCEPTION"}`)
+			return
+		}
 		w.Header().Set("Retry-After", "90")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		if strings.Contains(r.URL.Path, "/first/") {
@@ -226,6 +232,15 @@ func TestPortalLimits(t *testing.T) {
 		t.Fatal("request gap must cover exactly one portal")
 	}
 	a.next, a.gap, other.gap, other.next = time.Time{}, 0, 0, time.Time{}
+	if _, err := b.Fetch(t.Context(), 0, MaxPageSize); err == nil {
+		t.Fatal("expected a REST 3.0 resource limit")
+	}
+	if delay := time.Until(b.reserve("Event.get")); delay < 230*time.Second || delay > 240*time.Second {
+		t.Fatal("ignored REST 3.0 Retry-After", delay)
+	}
+	if !a.reserve("Event.get").IsZero() || !b.ReserveSend(msg).IsZero() {
+		t.Fatal("REST 3.0 resource limit paused another webhook or method")
+	}
 	if _, err := a.SendReserved(t.Context(), msg); err == nil {
 		t.Fatal("expected a method cooldown")
 	}

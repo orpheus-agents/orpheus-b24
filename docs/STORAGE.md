@@ -89,7 +89,9 @@ the connector reuses confirmed deliveries and keeps the delivery ID,
 attempts and retry time for pending or uncertain sends. If Bitrix24
 explicitly rejected the comment, the final answer gets a fresh delivery.
 History and retries follow the final answer order. The connector leaves
-published comments in place and never posts them twice.
+published comments in place and never posts them twice, even on cancellation.
+When a partial answer reuses a comment, the connector sends the timeout
+or token-limit notice separately.
 A failed run still delivers the available answer.
 A separate notice explains known errors in the configured language
 and includes the error code when valid. Internal error details stay out of

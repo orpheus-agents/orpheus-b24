@@ -90,9 +90,13 @@ func (e *Error) queryTimedOut() bool {
 	return e.Status == http.StatusServiceUnavailable && e.Code == "BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION"
 }
 
+func (e *Error) methodLimited() bool {
+	return e.Code == "OPERATION_TIME_LIMIT" || e.Code == "BITRIX_REST_V3_EXCEPTION_RATELIMITEXCEPTION"
+}
+
 // A throttle confirms rejection. Retry-After alone says nothing about delivery.
 func (e *Error) RateLimited() bool {
-	return e.Status == http.StatusTooManyRequests || e.Code == "QUERY_LIMIT_EXCEEDED" || e.Code == "OPERATION_TIME_LIMIT"
+	return e.Status == http.StatusTooManyRequests || e.Code == "QUERY_LIMIT_EXCEEDED" || e.methodLimited()
 }
 
 var safeCode = regexp.MustCompile("^[A-Za-z0-9_]{1,90}$")
@@ -216,7 +220,7 @@ func (c *Client) do(ctx context.Context, method string, args map[string]any, dst
 		}
 		slowBody := pageTimeout && res.StatusCode == http.StatusServiceUnavailable
 		switch {
-		case e.Code == "OPERATION_TIME_LIMIT":
+		case e.methodLimited():
 			e.Retry = 5 * time.Minute
 		case e.RateLimited():
 			e.Retry = 2 * time.Second
@@ -233,7 +237,7 @@ func (c *Client) do(ctx context.Context, method string, args map[string]any, dst
 		if e.Retry > 0 {
 			c.mu.Lock()
 			until := time.Now().Add(e.Retry)
-			if !e.RateLimited() || e.Code == "OPERATION_TIME_LIMIT" {
+			if !e.RateLimited() || e.methodLimited() {
 				if key := c.base + method; until.After(c.blocked[key]) {
 					c.blocked[key] = until
 				}

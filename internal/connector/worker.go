@@ -411,12 +411,20 @@ func (x *change) complete(r api.Run) error {
 		}
 		return x.enqueue(text, &part)
 	}
-	if len(s.Answers) > 0 && s.LastProgress != uuid.Nil && (r.Status == api.RunStatusCompleted || r.Status == api.RunStatusFailed) {
+	if len(s.Answers) > 0 && s.LastProgress != uuid.Nil {
 		if err := x.promote(&part, flush); err != nil {
 			return err
 		}
-	} else if err := flush(raw); err != nil {
-		return err
+	}
+	if part.PreviousSeq == nil {
+		if err := flush(raw); err != nil {
+			return err
+		}
+	} else if notice := limitNotice(r); notice != "" {
+		// Keep the limit notice independent of reused delivery receipts.
+		if err := x.emit("notice", x.c.messages.Text(notice), reply); err != nil {
+			return err
+		}
 	}
 	s.Answers = nil
 	x.wake(0)

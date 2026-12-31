@@ -142,6 +142,67 @@ func TestProgressReceiptsFollowAnswerOrder(t *testing.T) {
 	}))
 }
 
+func TestCancelledRunReusesPublishedProgress(t *testing.T) {
+	for _, tc := range []struct {
+		reason *api.RunStopReason
+		notice string
+		extra  bool
+	}{
+		{new(api.RunTimeout), "timeout", true},
+		{new(api.TokenLimit), "budget", true},
+		{new(api.RunTimeout), "timeout", false},
+		{nil, "", true},
+		{nil, "", false},
+	} {
+		t.Run(fmt.Sprintf("%s/extra=%t", tc.notice, tc.extra), func(t *testing.T) {
+			ctx := t.Context()
+			c, b := fixture(t, nil)
+			c.Routes.ByID["support"].Commentary = true
+			sid, rid := uuid.New(), uuid.New()
+			runningTask(t, c, sid, rid)
+			m := api.Message{ID: uuid.New(), SessionID: sid, RunID: rid, Role: api.Assistant, Kind: new(api.Progress), Text: "published"}
+			must(t, c.update(ctx, first, func(x *change) error { return x.messageUpdate(m) }))
+			sent, err := c.dispatch(ctx)
+			must(t, err)
+			if !sent || (<-b.sent).Text != m.Text {
+				t.Fatal("missing progress")
+			}
+			m.Kind = new(api.Answer)
+			r := api.Run{ID: rid, SessionID: sid, Status: api.RunStatusCancelled, StopReason: tc.reason, FinalMessage: &m}
+			if tc.extra {
+				r.FinalMessage = &api.Message{ID: uuid.New(), Text: "new result"}
+			}
+			must(t, c.update(ctx, first, func(x *change) error {
+				if err := x.messageUpdate(m); err != nil {
+					return err
+				}
+				return x.runUpdate(r)
+			}))
+			must(t, c.recover(ctx))
+			var want []string
+			if tc.extra {
+				want = append(want, "new result")
+			}
+			if tc.notice != "" {
+				want = append(want, c.messages.Text(tc.notice))
+			}
+			for _, text := range want {
+				sent, err = c.dispatch(ctx)
+				must(t, err)
+				if !sent {
+					t.Fatal("missing reply", text)
+				}
+				if got := <-b.sent; got.Text != text {
+					t.Fatalf("got %q, want %q", got.Text, text)
+				}
+			}
+			if sent, err = c.dispatch(ctx); err != nil || sent {
+				t.Fatal("unexpected extra reply", err)
+			}
+		})
+	}
+}
+
 func TestPromotedProgressRetryKeepsIdentity(t *testing.T) {
 	for _, stage := range []string{"queued", "interrupted", "stale", "opt-out", "exhausted"} {
 		t.Run(stage, func(t *testing.T) {

@@ -406,6 +406,18 @@ func (s *state) account(previous *int64, total int64) {
 	}
 }
 
+func limitNotice(r api.Run) string {
+	if r.Status == api.RunStatusCancelled && r.StopReason != nil {
+		switch *r.StopReason {
+		case api.RunTimeout:
+			return "timeout"
+		case api.TokenLimit:
+			return "budget"
+		}
+	}
+	return ""
+}
+
 func (s *state) finish(r api.Run, lang *localize.Catalog) string {
 	stopping := s.Cancel != nil && s.Cancel.RunID == r.ID && s.Cancel.SessionID == r.SessionID
 	if stopping {
@@ -431,13 +443,8 @@ func (s *state) finish(r api.Run, lang *localize.Catalog) string {
 		return answer
 	}
 	if r.Status == api.RunStatusCancelled {
-		if r.StopReason != nil {
-			switch *r.StopReason {
-			case api.RunTimeout:
-				return lang.Format("timeout", localize.Data{Answer: answer})
-			case api.TokenLimit:
-				return lang.Format("budget", localize.Data{Answer: answer})
-			}
+		if notice := limitNotice(r); notice != "" {
+			return lang.Format(notice, localize.Data{Answer: answer})
 		}
 		if answer != "" || stopping {
 			return answer
