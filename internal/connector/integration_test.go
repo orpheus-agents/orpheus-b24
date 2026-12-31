@@ -27,31 +27,21 @@ import (
 )
 
 type fakeBot struct {
-	reserve    func() time.Time
-	memberName func(string, int64) string
-	sent       chan bitrix24.Outgoing
-	page       bitrix24.Page
-	sendErr    error
+	sent    chan bitrix24.Outgoing
+	page    bitrix24.Page
+	sendErr error
 }
 
 func runSingle(ctx context.Context, c *Connector) error {
-	locks := Ownership{}
-	defer locks.Close()
-	if err := locks.Reserve(ctx, []*Connector{c}); err != nil {
+	if err := c.Lock(ctx); err != nil {
 		return err
 	}
+	defer c.Unlock()
 	return c.Run(ctx)
 }
 
 func (c *Connector) ingest(ctx context.Context, offset int64, p bitrix24.Page) error {
 	return c.savePage(ctx, offset, p, time.Now())
-}
-
-func (b *fakeBot) MemberName(_ context.Context, dialog string, id int64) string {
-	if b.memberName == nil {
-		return ""
-	}
-	return b.memberName(dialog, id)
 }
 
 func (b *fakeBot) Validate(context.Context) error { return nil }
@@ -63,9 +53,6 @@ func (b *fakeBot) Fetch(_ context.Context, offset int64, _ int) (bitrix24.Page, 
 }
 
 func (b *fakeBot) ReserveSend(bitrix24.Outgoing) time.Time {
-	if b.reserve != nil {
-		return b.reserve()
-	}
 	return time.Time{}
 }
 
@@ -100,9 +87,9 @@ func loadRoutes(t *testing.T, replacements ...string) *config.Routes {
 	dir := t.TempDir()
 	wf := strings.NewReplacer(replacements...).Replace(testWorkflow)
 	must(t, os.WriteFile(filepath.Join(dir, "w.md"), []byte(wf), 0600))
-	routes, err := config.Load(dir)
+	groups, err := config.LoadAll(dir)
 	must(t, err)
-	return routes
+	return groups[0]
 }
 
 func testMessages(t *testing.T) *localize.Catalog {
@@ -221,22 +208,30 @@ func must(t *testing.T, e error) {
 
 const first = "support/chat7"
 
+func TestBotLockExcludesAnotherPoller(t *testing.T) {
+	ctx := t.Context()
+	c, _ := fixture(t, nil)
+	other := New(c.DB, c.Core, &bitrix24.Client{ID: c.BotID, Portal: c.Portal}, c.Routes, c.messages)
+	must(t, c.Lock(ctx))
+	if err := other.Lock(ctx); err == nil {
+		other.Unlock()
+		c.Unlock()
+		t.Fatal("second poller acquired the same bot")
+	}
+	c.Unlock()
+	must(t, other.Lock(ctx))
+	other.Unlock()
+}
+
 func TestStoredQueueAcrossRestart(t *testing.T) {
 	ctx := t.Context()
 	c, _ := fixture(t, nil)
-	// The v0.2.0 queue holds one input per entry.
-	const dialog = `{"Workflow":"support","Dialog":"chat7","Queue":[
-		{"Input":{"Dialog":"chat7","ID":1,"Author":1,"Text":"one"},"Transferred":true},
-		{"Input":{"Dialog":"chat7","ID":2,"Author":2,"Text":"two"},"Transferred":false}
-	]}`
-	_, err := c.DB.Exec(ctx, "INSERT INTO b24_dialogs (source, id, state) VALUES ($1, $2, $3)", c.source, first, dialog)
-	must(t, err)
-	must(t, c.recover(ctx))
+	must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{
+		event(1, 1, "one"), event(2, 2, "two"),
+	}}))
 	must(t, c.update(ctx, first, func(x *change) error {
 		q := x.s.Queue
-		if len(q) != 2 || !q[0].Transferred || q[0].Messages[0].Input.Text != "one" || q[1].Messages[0].Input.Text != "two" {
-			t.Fatal("lost queued input on upgrade")
-		}
+		q[0].Transferred = true
 		q[0].Messages = append(q[0].Messages, q[1].Messages...)
 		x.s.Queue = q[:1]
 		return nil
@@ -330,13 +325,13 @@ func TestRecoverInterruptedAnswer(t *testing.T) {
 				return x.emit("answer", strings.Repeat("x", 20000)+"tail", 1)
 			}))
 			var id string
-			must(t, c.DB.QueryRow(ctx, "SELECT template_id::text FROM b24_outbox WHERE previous_seq IS NULL").Scan(&id))
+			must(t, c.DB.QueryRow(ctx, "SELECT template_id::text FROM b24_outbox WHERE seq=(SELECT min(seq) FROM b24_outbox)").Scan(&id))
 			parsed, err := uuid.Parse(id)
 			if err != nil || parsed.Version() != 4 || parsed.String() != id {
 				t.Fatal("expected a stored lowercase UUIDv4", id)
 			}
 			if stage == "before-request" {
-				_, err := c.DB.Exec(ctx, "UPDATE b24_outbox SET status='sending',attempts=1 WHERE previous_seq IS NULL")
+				_, err := c.DB.Exec(ctx, "UPDATE b24_outbox SET status='sending',attempts=1 WHERE seq=(SELECT min(seq) FROM b24_outbox)")
 				must(t, err)
 			} else {
 				b.sendErr = bitrix24.ErrUnconfirmed
@@ -348,7 +343,7 @@ func TestRecoverInterruptedAnswer(t *testing.T) {
 				b.sendErr = nil
 				if stage == "after-acceptance" {
 					// The process exited before saving the outcome of the HTTP call.
-					_, err = c.DB.Exec(ctx, "UPDATE b24_outbox SET status='sending' WHERE previous_seq IS NULL")
+					_, err = c.DB.Exec(ctx, "UPDATE b24_outbox SET status='sending' WHERE seq=(SELECT min(seq) FROM b24_outbox)")
 					must(t, err)
 				}
 			}

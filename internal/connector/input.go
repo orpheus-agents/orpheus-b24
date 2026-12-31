@@ -62,7 +62,7 @@ func (x *change) applyInput(m bitrix24.Input) error {
 		case i < 0:
 			s.editDiscussion(m)
 		case m.Change == bitrix24.Delete || !m.Mention || strings.TrimSpace(m.Text) == "" && len(m.Files) == 0:
-			s.removeQueued(i, matches)
+			s.filterQueue(i, matches, nil)
 		default:
 			for j := range s.Queue[i].Messages {
 				item := &s.Queue[i].Messages[j]

@@ -1,7 +1,7 @@
--- name: EnqueuePart :one
+-- name: EnqueuePart :exec
 INSERT INTO b24_outbox (source, dialog, generation, kind, body, reply_id, command_id,
-                        requester, previous_seq, turn_no, template_id, agent_message_id, mention_user_id, mention_name)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING seq;
+                        requester, delivery_id, turn_no, template_id, agent_message_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12);
 
 -- name: SentMessage :one
 SELECT EXISTS (
@@ -29,36 +29,26 @@ SET status = CASE WHEN template_id IS NOT NULL AND attempts < sqlc.arg(max_attem
 WHERE source = sqlc.arg(source) AND status = 'sending';
 
 -- name: NextDelivery :one
--- A promoted comment can already be visible before the beginning of
--- the answer. Follow its dependencies until a regular receipt or the root.
-WITH RECURSIVE candidate AS (
-    SELECT o.*
-    FROM b24_outbox o
-    WHERE o.source = $1 AND o.status = 'queued' AND o.due <= now()
-      AND NOT EXISTS (
-          SELECT 1 FROM b24_outbox a WHERE a.source = o.source AND a.dialog = o.dialog
-            AND COALESCE(a.answer_order,a.seq) < COALESCE(o.answer_order,o.seq)
-            AND a.status IN ('queued', 'sending')
-      )
-    ORDER BY COALESCE(o.answer_order,o.seq) LIMIT 1
-), confirmed(previous_seq, answer_order) AS (
-    SELECT p.previous_seq, p.answer_order FROM b24_outbox p
-    JOIN candidate o ON o.previous_seq = p.seq
-    WHERE p.status = 'sent'
-    UNION ALL
-    SELECT p.previous_seq, p.answer_order FROM b24_outbox p
-    JOIN confirmed c ON p.seq = c.previous_seq
-    WHERE c.answer_order IS NOT NULL AND p.status = 'sent'
-)
+-- All parts of one reply share a delivery ID. Published comments may have
+-- become answer parts out of order, so check for any earlier unsent part.
 SELECT o.seq, o.dialog, o.generation, o.kind, o.body, o.reply_id, o.command_id,
-       o.attempts, o.rejected_attempts, o.requester, o.mention_user_id, o.mention_name, o.turn_no, COALESCE(o.template_id::text, '')::text AS template_id,
-       (o.previous_seq IS NULL OR EXISTS (
-           SELECT 1 FROM confirmed WHERE previous_seq IS NULL OR answer_order IS NULL
-       ))::boolean AS ready
-FROM candidate o;
+       o.attempts, o.rejected_attempts, o.requester, o.turn_no, COALESCE(o.template_id::text, '')::text AS template_id,
+       NOT EXISTS (
+           SELECT 1 FROM b24_outbox p
+           WHERE p.delivery_id = o.delivery_id AND p.status <> 'sent'
+             AND COALESCE(p.answer_order,p.seq) < COALESCE(o.answer_order,o.seq)
+       ) AS ready
+FROM b24_outbox o
+WHERE o.source = $1 AND o.status = 'queued' AND o.due <= now()
+  AND NOT EXISTS (
+      SELECT 1 FROM b24_outbox a WHERE a.source = o.source AND a.dialog = o.dialog
+        AND COALESCE(a.answer_order,a.seq) < COALESCE(o.answer_order,o.seq)
+        AND a.status IN ('queued', 'sending')
+  )
+ORDER BY COALESCE(o.answer_order,o.seq) LIMIT 1;
 
 -- name: DeferDelivery :exec
-UPDATE b24_outbox SET due = $2, mention_user_id = $3, mention_name = $4
+UPDATE b24_outbox SET due = $2
 WHERE seq = $1 AND status = 'queued';
 
 -- name: ClaimDelivery :execrows
@@ -85,7 +75,7 @@ ORDER BY seq;
 -- name: PromotePart :one
 -- Keep seq stable for an in-flight receipt. Allocate the final position
 -- from the same sequence as new parts in this transaction.
-UPDATE b24_outbox SET kind='answer', previous_seq=$2,
+UPDATE b24_outbox SET kind='answer', delivery_id=$2,
     answer_order=nextval(pg_get_serial_sequence('b24_outbox', 'seq')),
     status=CASE WHEN status='discarded' THEN 'queued' ELSE status END
 WHERE seq=$1 AND kind='progress'

@@ -1,6 +1,6 @@
 # Workflows and access
 
-Edit the YAML header in `workflows.local/assistant.md`. Write agent instructions below the second `---`. Reference secrets by environment variable name. Compose mounts the directory at `/workflows`. The standalone binary reads `WORKFLOWS_DIR` (default `workflows`).
+Edit the YAML header in your existing `workflows.local/*.md` file. The sample is named `assistant.md`. Write agent instructions below the second `---`. Reference secrets by environment variable name. Compose mounts the directory at `/workflows`. The standalone binary reads `WORKFLOWS_DIR` (default `workflows`).
 
 ## Routing
 
@@ -15,26 +15,10 @@ allowed_chat_ids: [7]
 - Private chats require a listed user and `direct_messages: true`.
 - Forwarded messages never start tasks or run commands. Send a new message to the bot and quote the original for context.
 - Groups require a listed chat and an explicit user list. **An empty user list lets every human in a listed group start, stop and reset tasks.** A missing or null list is invalid.
-- In groups, mention the bot. You can also reply to the bot in the same chat. The first part of the answer quotes the question. An author's edit or deletion applies if the connector receives it before the first dispatch to Orpheus.
+- By default, mention the bot in a group or reply to it in the same chat. A [supervisor](#group-discussion) supports additional triggers. The first part of the answer quotes the question. An author's edit or deletion applies if the connector receives it before the first dispatch to Orpheus.
 
-### Personal mentions
-
-The [sample instructions](../workflows/assistant.md) let the agent address
-one author at the start of a final group answer with `[USER=123]Name[/USER]`.
-Use the sender ID and exact name from the conversation. Authors of confirmed
-clarifications qualify even before the connector saves them to history.
-To enable this in an existing workflow, copy the mention instruction into the body.
-
-Before each attempt the connector checks access and looks up the author in the [chat member list](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/chats/chat-user-list.html).
-The first part reserves room for the mention within the 20,000-character limit.
-The lookup covers up to 200 recent participants. Unverified names stay plain
-text. If the lookup triggers a rate limit, the connector sends plain text
-after the cooldown. Commands, progress messages and mass mentions cannot
-trigger a personal mention.
-
-The connector skips group progress messages that start with a personal
-mention. If Orpheus turns one into a final answer, the connector verifies
-the recipient and sends the reply once.
+The agent can address authors by name in plain text. Its replies never
+activate personal or group mention tags.
 
 ### Multiple bots
 
@@ -67,10 +51,12 @@ Set a unique `id`, a `revision` string, an active `profile` and a Linux `sandbox
 
 ### Group discussion
 
-A regular `bot` sees addressed messages. For group discussion register a
+A regular `bot` sees addressed messages. To collect new discussion or enable
+custom triggers, register a
 [`supervisor`](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/events/events.html)
-and set `bitrix24.type: supervisor` in each workflow. Check the group's
-privacy policy before enabling collection.
+and set `bitrix24.type: supervisor` in each workflow for that bot.
+Check the group's privacy policy before enabling collection. Only received
+events supply context. The connector does not fetch older chat history.
 
 ```yaml
 group_context: true
@@ -89,15 +75,19 @@ The agent receives author names, IDs and timestamps when available.
 Set `start_on_mention: false` to invoke on every eligible message.
 Default settings require a mention or reply and omit group discussion.
 
-The window starts at the first request. The default `0s` submits immediately.
+### Batch consecutive requests
+
+`message_batch_window` works with either bot type. The window starts
+at the first request. The default `0s` adds no batching delay.
 A positive duration groups consecutive requests into one run. The connector
 includes messages at the cutoff. Bitrix24 can timestamp messages to the
 second, so the connector waits for a later event or a final page fetched
 after the entire cutoff second. Intermediate pages without timestamps leave
 the window open.
-During a run the batch becomes one clarification with one
-receipt. If the requests alone exceed the size limit, the bot rejects the
-whole batch and sends one notice.
+A batch sent to an active run becomes one clarification with one receipt.
+A message that would exceed the file count or 256-message limit starts
+another batch. If the requests alone exceed the context or 1 MiB payload
+limit, the connector rejects the batch with one notice.
 
 ### Select a profile
 
@@ -119,10 +109,13 @@ bot or service credentials. See [run limits and draining](PROCESS.md#run-limits-
 
 ## Sessions and history
 
-After changing workflow files use `docker compose kill -s HUP connector`.
-An invalid replacement leaves the current settings active. Recreate the
-container to change environment variables. Lowering the context budget
-rebuilds unsent requests. Retries keep the original body and key.
+Use `docker compose kill -s HUP connector` for workflow changes on existing
+bots, including access lists. An invalid replacement leaves all bots on the
+previous settings. Lowering the context budget rebuilds unsent requests.
+Retries keep the original body and key.
+
+To add or remove a bot, change its ID, type, credential variables or
+environment, run `docker compose up -d --force-recreate connector`.
 
 | When | Next request |
 |---|---|
@@ -162,8 +155,9 @@ In Orpheus, open **Settings → Services → Add service** or send an authentica
 ### Enable downloads
 
 Add the service code under `files.service` in the workflow's YAML header.
-Only the `before_run` hook needs these credentials. Workflows can share the
-file service, but the connector rejects it in any agent's `services` list.
+Only workflows for the same bot can share a file service. The `before_run`
+hook uses its credentials. The connector rejects the file service in any
+agent's `services` list.
 
 ```yaml
 files:
@@ -196,10 +190,13 @@ Do not access credentials or external services.
 
 ### Restore and clarify
 
-A replacement session restores files only from authors who still have access.
-Current requests take priority. Only IDs persist, never temporary download URLs.
-With `AGENTBOX_API_KEY` set on the connector, the SDK can import a clarification
-into the active sandbox through stdin. The command receives file bytes and a
+Current requests take priority. A replacement session uses spare file slots
+for recent requests and delivered clarifications from authors who still have
+access. Discussion alone supplies no files. The connector stores file IDs
+and requests fresh download URLs. A deleted file may be unavailable.
+
+With both `files.service` and `AGENTBOX_API_KEY` configured, the SDK can
+import a clarification into the active sandbox through stdin. The command receives file bytes and a
 manifest without portal credentials. The connector waits for the hook to
 confirm that it saved the files and published the manifest before sending
 the clarification. During long writes it rechecks the task between chunks
@@ -211,7 +208,8 @@ and requeues the unsent batch once. The file and caption stay together
 even if the import finished and a reload changed the batch window.
 Set `AGENTBOX_API_URL` for a custom endpoint.
 Connecting may extend the sandbox lifetime. The connector saves a deferred
-file batch as one queue entry, even across edits and reloads. A starting
+file batch as one queue entry, even across edits and reloads. A compatible
 run can accept it once ready. If the run is ending, the key is missing or
-the import fails, the batch waits for the next run. Later requests stay
-behind it.
+the import fails, the unsent batch waits for the next run. Later requests
+stay behind it. [Check delivery](STORAGE.md#clarifications)
+before treating an accepted clarification as undelivered.

@@ -72,7 +72,7 @@ class Mock(BaseHTTPRequestHandler):
         if data["botId"] == 457:
             assert data["botToken"] == "second"
             if self.path.endswith("Bot.get"):
-                # One preflight for the locked reload and one for the valid reload.
+                # One startup check and one preflight for the valid reload.
                 second_checks += 1
                 if second_checks > 2:
                     return self.send({"error": "BOT_NOT_FOUND"}, 400)

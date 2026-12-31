@@ -68,8 +68,6 @@ func (c *Connector) sampleQueue(ctx context.Context) error {
 }
 
 // SystemHandler serves private process information without querying dependencies.
-func (c *Connector) SystemHandler() http.Handler { return SystemHandler([]*Connector{c}) }
-
 func SystemHandler(bots []*Connector) http.Handler {
 	registry := prometheus.NewRegistry()
 	for i, c := range bots {

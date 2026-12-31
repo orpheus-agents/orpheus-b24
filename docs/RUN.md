@@ -1,21 +1,21 @@
 # Connect a Bitrix24 Messenger bot
 
-Start with one bot and a dedicated connector database. The connector polls
-`imbot.v2.Event.get` over HTTPS. No public listener is required.
-Start with a working [Orpheus 0.28.0+ deployment](PROCESS.md#orpheus).
+Use Docker with Compose and a working [Orpheus 0.28.0+ deployment](PROCESS.md#orpheus).
+The connector polls `imbot.v2.Event.get` over HTTPS. No public listener is required.
+Compose runs PostgreSQL and migrations. The host needs no Go, Goose or sqlc installation.
 
 ## 1. Configure the connector
 
-For a new installation, run these commands from the repository root.
-For a published image, skip `make image` and set `B24_IMAGE` in `.env`.
-For an upgrade, keep the existing `.env` and workflows. Follow the
-[upgrade steps](#3-start-with-docker-compose).
+Use a [fresh database](STORAGE.md#database-migrations) for the first 0.3 start.
+Run these commands from the repository root. Keep existing workflows under
+their current names. The sample is only for a directory with no workflows.
 
 ```sh
-make image
-install -m 600 .env.example .env
-mkdir workflows.local
-cp workflows/assistant.md workflows.local/
+[ -e .env ] || install -m 600 .env.example .env
+mkdir -p workflows.local
+if [ -z "$(find workflows.local -maxdepth 1 -type f -name '*.md' ! -name '.*' ! -name '#*' -print -quit)" ]; then
+  cp workflows/assistant.md workflows.local/
+fi
 ```
 
 In Bitrix24, open **Developers → Other → Incoming webhook**. Grant only
@@ -35,7 +35,7 @@ Fill in `.env`. Keep secrets out of Git and logs.
 | `ORPHEUS_API_KEY` | One service key from Orpheus `PUBLIC_API_KEYS`, without the `Bearer` prefix |
 | `B24_LANGUAGE` | Connector replies in `en` (default) or `ru` |
 | `B24_RETENTION_DAYS` | [Delivery record retention](STORAGE.md#retention) in days, default `30` |
-| `B24_IMAGE` | Defaults to `orpheus-b24:local`. For a release, use `retailcrm/orpheus-b24:<version>` without the leading `v` |
+| `B24_IMAGE` | Shared by the connector and migrations. [Select the image](#3-start-with-docker-compose) before starting either service |
 | `AGENTBOX_API_KEY` | Optional. Enables [file clarifications during a run](WORKFLOWS.md#restore-and-clarify) with a configured file service |
 | `AGENTBOX_API_URL` | Optional custom AgentBox API endpoint |
 
@@ -57,8 +57,10 @@ networks:
 
 ## 2. Register the bot and commands
 
-For an existing bot, keep its ID and token. Skip registration and run only
-the missing command registrations with that ID. If all five exist, go to step 3.
+If the bot and all five commands exist, keep its ID and token and skip to step 3.
+If a command is missing, replace the entire `bot_id=$(...)` block below
+with your bot ID, for example `bot_id=456`. Keep only the missing
+`register_command` calls. Never run `Bot.register` again for that bot.
 
 For a new bot, replace `my_team_orpheus` with a unique code. For
 [group discussion](WORKFLOWS.md#group-discussion), change `type` to
@@ -120,19 +122,23 @@ to correct a hidden command.
 
 ## 3. Start with Docker Compose
 
-For a published upgrade, use the matching `compose.yaml`, set `B24_IMAGE`,
-then run `docker compose pull`. Keep your database volume and access lists.
-[Check the migration path](STORAGE.md#database-migrations) before starting.
-Explicit settings still apply. If omitted, `max_session_tokens` now defaults
-to 100,000,000 and `send_commentary_messages` to `true`. Review your
-[agent settings](WORKFLOWS.md#agent-settings) and add the
-[mention instruction](WORKFLOWS.md#personal-mentions) to existing workflows
-if needed.
-
-Edit the YAML between the two `---` lines in `workflows.local/assistant.md`.
+Edit the YAML between the two `---` lines in your workflow file under `workflows.local/`.
 Set `bitrix24.bot_id` to the bot ID and use active Orpheus names for `profile`
 and `sandbox_template`. On first install leave both access lists empty.
 Keep the file readable by UID 65532. Stop any other process polling this bot.
+
+Choose one image in `.env`. Run `unset B24_IMAGE` in your shell first so
+an exported value cannot override the file.
+
+- **Local build.** Replace any old tag with `B24_IMAGE=orpheus-b24:local`
+  and run `make image`. Building the image does not change the Compose setting.
+- **Published image.** Use the matching `compose.yaml`, set
+  `B24_IMAGE=retailcrm/orpheus-b24:<version>` without the leading `v`
+  and run `docker compose pull`.
+
+Run `docker compose config --images` before starting. Stop if it lists an
+old connector image. Running 0.2 migrations on the new volume creates a
+schema that 0.3 cannot use.
 
 ```sh
 docker compose run --rm --no-deps connector check &&
@@ -155,15 +161,15 @@ curl -fsS http://127.0.0.1:8083/metrics | grep '^orpheus_b24_last_poll_timestamp
 ## 4. Grant access and test
 
 1. Send `/id` in a private chat with the bot. Copy your **user ID**.
-2. Set `allowed_user_ids: [12]` in `workflows.local/assistant.md`, replacing
+2. Set `allowed_user_ids: [12]` in your workflow file, replacing
    `12` with your ID. Keep `allowed_chat_ids: []` for private chats only.
 3. Run `docker compose kill -s HUP connector` to reload the workflow.
 4. Send `/help` to see all five commands. Ask a short question and check
    the answer in chat and the completed run in Orpheus.
 
-After editing `.env`, run `docker compose up -d` again. Keep the database
-volume when upgrading. The connector and database restart with the host
-unless you stopped them manually.
+After editing `.env` or changing bot connections, run
+`docker compose up -d --force-recreate connector`. The connector and
+database restart with the host unless you stopped them manually.
 
 See [group access](WORKFLOWS.md#routing) and [troubleshooting](STORAGE.md).
 
@@ -183,4 +189,6 @@ the original message is missing, the bot can reply without the quote.
 | `/new` | Resets the chat for everyone, cancels work and drops pending replies. Does not recall delivered messages. |
 
 Only `/id` is public. Allowed users share one group conversation. Private chats
-stay separate. During a task the agent can receive text and [file clarifications](WORKFLOWS.md#restore-and-clarify). If it cannot accept one, the connector queues the request for another run.
+stay separate. During a task the agent can receive text and [file clarifications](WORKFLOWS.md#restore-and-clarify).
+Unsent requests wait in the queue. For a clarification already submitted,
+the [delivery result](STORAGE.md#clarifications) determines whether it can move to another run.

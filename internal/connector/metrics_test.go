@@ -16,7 +16,7 @@ import (
 func samples(t *testing.T, c *Connector) string {
 	t.Helper()
 	recorder := httptest.NewRecorder()
-	c.SystemHandler().ServeHTTP(recorder, httptest.NewRequest("GET", "/metrics", nil))
+	SystemHandler([]*Connector{c}).ServeHTTP(recorder, httptest.NewRequest("GET", "/metrics", nil))
 	s := recorder.Body.String()
 	if recorder.Code != 200 || strings.Contains(s, "chat7") || strings.Contains(s, "private details") {
 		t.Fatal("unsafe or unavailable metrics")
@@ -144,7 +144,7 @@ func TestDeliverySamples(t *testing.T) {
 }
 func TestPrivateEndpoints(t *testing.T) {
 	c := &Connector{metrics: newMetrics()}
-	handler := c.SystemHandler()
+	handler := SystemHandler([]*Connector{c})
 	for _, tc := range []struct {
 		path  string
 		ready bool

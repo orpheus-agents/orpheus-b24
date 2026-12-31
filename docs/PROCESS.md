@@ -24,9 +24,8 @@ mode. `serve` retries temporary catalog and bot failures every five seconds,
 respecting longer portal cooldowns. Invalid settings stop startup.
 
 Use a direct PostgreSQL connection or session pooling. Allow one connection
-per bot plus at least one for normal work. During reload, count both current
-and newly added bots. The process reserves new locks before stopping any
-poller. If a lock is taken or the pool is too small, the old bots keep running.
+per bot plus at least one for normal work. Each bot holds its database
+lock until the process stops.
 
 [Bitrix24 Cloud](https://apidocs.bitrix24.com/settings/performance/limits.html)
 counts requests by portal and source IP. In one process, bots on the same
@@ -41,16 +40,16 @@ Keep the system listener private. `LISTEN_ADDR` defaults to `127.0.0.1:8080`.
 startup and shutdown and 200 after recovery. A process may be ready even
 if the latest poll failed.
 
-Readiness requires every configured bot. On SIGHUP the connector checks
-the catalog and bots once, while the old pollers are still running.
-After a successful check and lock reservation, the new pollers resume
-from PostgreSQL without repeating the API checks.
+Readiness requires every configured bot. SIGHUP reloads workflows for the
+same connections. The connector validates all routes before stopping any
+poller. A failed check leaves the current settings active.
 Wait for delivery and cancellation before removing a bot. A removed bot's
 records stay in the database. A fatal bot error stops the shared process.
 
 `GET /metrics` exports the following Prometheus series with prefix `orpheus_b24_`.
-Timestamps are Unix seconds and start at zero. Counters reset on restart or successful reload. Multiple bots add a numeric
-`slot` label in first workflow filename order.
+Timestamps are Unix seconds and start at zero. Counters reset on process
+restart. With multiple bots, the numeric `slot` label follows the order
+of the first workflow filenames at startup and stays stable across reloads.
 No scrape queries the database or the portal.
 
 | Metric suffix | Meaning |
@@ -84,7 +83,8 @@ delivery continue. Change it back to `false` and reload to resume queued work.
 Goldmark parses Markdown. The connector renders headings, emphasis,
 strikethrough and code as [Bitrix24 BB codes](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/messages/message-formatting.html).
 Long answers and unsupported constructs keep their source text.
-The connector neutralizes actionable tags except for a [verified personal mention](WORKFLOWS.md#personal-mentions).
+Bitrix24 does not support escaping BB codes. The connector replaces the
+opening bracket of command and notification tags with `［` in agent output.
 The activity indicator updates at most once every 20 seconds per run,
 even when the event stream reconnects. After a restart or reload, recovered
 runs wait 20 seconds before the first update. Rate limits can suppress it.

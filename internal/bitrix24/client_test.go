@@ -14,6 +14,10 @@ import (
 	"time"
 )
 
+func newTestClient(webhook, token string, id int64) (*Client, error) {
+	return Portals{}.New(webhook, token, id)
+}
+
 func TestBotAndSending(t *testing.T) {
 	const template = "982330fc-3ab5-4c80-a69b-e495de900a60"
 	var reply string
@@ -36,7 +40,7 @@ func TestBotAndSending(t *testing.T) {
 		_, _ = fmt.Fprint(w, reply)
 	}))
 	defer srv.Close()
-	cl, err := New(srv.URL+"/rest/1/test_webhook/", "private", 42)
+	cl, err := newTestClient(srv.URL+"/rest/1/test_webhook/", "private", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +92,7 @@ func TestInvalidHTTPSStopsBotChecks(t *testing.T) {
 				srv.StartTLS()
 			}
 			defer srv.Close()
-			c, err := New("https://"+srv.Listener.Addr().String()+"/rest/1/private/", "token", 42)
+			c, err := newTestClient("https://"+srv.Listener.Addr().String()+"/rest/1/private/", "token", 42)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -141,12 +145,12 @@ func TestDecode(t *testing.T) {
 func TestParts(t *testing.T) {
 	for _, n := range []int{19999, 20000, 20001, 40001} {
 		txt := strings.Repeat("ё", n-1) + "🙂"
-		parts := Parts(txt, nil)
+		parts := Parts(txt)
 		if strings.Join(parts, "") != txt || len(parts) != (n+19999)/20000 {
 			t.Fatal(n)
 		}
 	}
-	if strings.Contains(Parts("[USER=all]Все[/USER] [SEND=/stop]", nil)[0], "[") {
+	if strings.Contains(Parts("[USER=all]Все[/USER] [SEND=/stop]")[0], "[") {
 		t.Fatal("active markup")
 	}
 }
@@ -169,7 +173,7 @@ func TestServiceUnavailableRetryAfter(t *testing.T) {
 				http.Error(w, "maintenance", http.StatusServiceUnavailable)
 			}))
 			defer srv.Close()
-			c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+			c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -266,7 +270,7 @@ func TestMethodCooldown(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"error":"OPERATION_TIME_LIMIT"}`)
 	}))
 	defer srv.Close()
-	c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+	c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,14 +311,14 @@ func TestFatalBotErrors(t *testing.T) {
 
 func TestInvalidWebhook(t *testing.T) {
 	for _, url := range []string{"http://portal.invalid/rest/1/key", "https://user@a.invalid/rest/1/key", "https://a.invalid/rest/1/key?", "https://a.invalid/rest/1/key#", "https://a.invalid/rest/1/key?test=1", "https://a.invalid/rest/1/%61bc", "https://a.invalid/rest/1/secret/extra"} {
-		if _, err := New(url, "private", 42); err == nil {
+		if _, err := newTestClient(url, "private", 42); err == nil {
 			t.Error("accepted invalid URL")
 		}
 	}
 }
 func TestPortalIdentity(t *testing.T) {
 	for _, host := range []string{"example.org:", "example.org:0", "example.org:65536", "example.org:99999"} {
-		if _, err := New("https://"+host+"/rest/1/test/", "test", 42); err == nil {
+		if _, err := newTestClient("https://"+host+"/rest/1/test/", "test", 42); err == nil {
 			t.Errorf("accepted %q", host)
 		}
 	}
@@ -322,7 +326,7 @@ func TestPortalIdentity(t *testing.T) {
 		"EXAMPLE.org:443": "example.org", "example.org": "example.org", "example.org:00443": "example.org",
 		"example.org:8443": "example.org:8443", "[::1]:443": "[::1]", "[::1]:9443": "[::1]:9443",
 	} {
-		c, err := New("https://"+host+"/rest/1/test/", "test", 42)
+		c, err := newTestClient("https://"+host+"/rest/1/test/", "test", 42)
 		if err != nil || c.Portal != want {
 			t.Errorf("portal %q expected %q, err=%v", host, want, err)
 		}
@@ -342,7 +346,7 @@ func TestFetchAndDecode(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"result":{"events":[{"eventId":33,"type":"ONIMBOTV2COMMANDADD","data":{"bot":{"id":42},"command":{"id":7,"command":"/help"},"user":{"id":11},"chat":{"id":5,"type":"private","dialogId":"11"},"message":{"id":6,"chatId":5,"authorId":11,"text":"/help"}}}],"nextOffset":34,"hasMore":false}}`)
 	}))
 	defer server.Close()
-	c, err := New(server.URL+"/rest/1/demo/", "bot", 42)
+	c, err := newTestClient(server.URL+"/rest/1/demo/", "bot", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +394,7 @@ func TestGroupCommandUsesOrdinaryReply(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"result":{"id":12}}`)
 	}))
 	defer srv.Close()
-	c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+	c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -463,7 +467,7 @@ func TestSmallerFetchPreservesOffset(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"result":{"events":[{"eventId":41,"type":"ONIMBOTV2JOINCHAT","data":{}}],"nextOffset":42}}`)
 	}))
 	defer srv.Close()
-	c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+	c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,7 +501,7 @@ func TestFetchReducesLimitAfterQueryTimeout(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"result":{"events":[{"eventId":41,"type":"ONIMBOTV2JOINCHAT","data":{}}],"nextOffset":42}}`)
 	}))
 	defer srv.Close()
-	c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+	c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -547,7 +551,7 @@ func TestFetchClientDeadline(t *testing.T) {
 				_, _ = fmt.Fprint(w, `{"result":{"events":[{"eventId":41,"type":"ONIMBOTV2JOINCHAT","data":{}}],"nextOffset":42}}`)
 			}))
 			defer srv.Close()
-			c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+			c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -588,7 +592,7 @@ func TestFetchStopsShrinkingAtOneOrUnrelatedError(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"error":%q}`, tc.code)
 			}))
 			defer srv.Close()
-			c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+			c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -609,7 +613,7 @@ func TestQueryTimeoutCooldownOnlyBlocksPolling(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"error":"BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION"}`)
 	}))
 	defer srv.Close()
-	c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+	c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -661,7 +665,7 @@ func TestBotCheckDistinguishesInvalidBodyFromInterruption(t *testing.T) {
 				_, _ = fmt.Fprint(w, tc.body)
 			}))
 			defer srv.Close()
-			c, err := New(srv.URL+"/rest/1/private/", "private", 42)
+			c, err := newTestClient(srv.URL+"/rest/1/private/", "private", 42)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -742,7 +746,7 @@ func TestDownloadUsesOnlyThePortal(t *testing.T) {
 		_, _ = io.WriteString(w, "data")
 	}))
 	defer srv.Close()
-	c, err := New(srv.URL+"/rest/1/test/", "secret", 42)
+	c, err := newTestClient(srv.URL+"/rest/1/test/", "secret", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -781,7 +785,7 @@ func TestNotify(t *testing.T) {
 		_, _ = io.WriteString(w, `{"result":{"result":true}}`)
 	}))
 	defer srv.Close()
-	cl, err := New(srv.URL+"/rest/1/test/", "secret", 42)
+	cl, err := newTestClient(srv.URL+"/rest/1/test/", "secret", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -791,90 +795,5 @@ func TestNotify(t *testing.T) {
 	cl.Notify(t.Context(), "chat7")
 	if calls != 1 {
 		t.Fatal("indicator exceeded rate limit")
-	}
-}
-
-func TestMemberName(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			DialogID     string
-			BotID, Limit int
-		}
-		if json.NewDecoder(r.Body).Decode(&req) != nil || !strings.HasSuffix(r.URL.Path, "/imbot.v2.Chat.User.list") || req.BotID != 42 || req.Limit != 200 {
-			t.Error("unexpected membership request")
-		}
-		if req.DialogID != "chat7" {
-			http.Error(w, "unavailable", http.StatusForbidden)
-			return
-		}
-		_, _ = fmt.Fprint(w, `{"result":[
-			{"id":1,"name":"A","active":true,"type":"user"},
-			{"id":2,"name":"B","active":true,"type":"bot","bot":true},
-			{"id":3,"name":"C","active":true,"type":"user","connector":true},
-			{"id":4,"name":"D","active":false,"type":"user"}]}`)
-	}))
-	defer srv.Close()
-	c, err := New(srv.URL+"/rest/1/test/", "test", 42)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.http.Transport = srv.Client().Transport
-	c.gap = 0
-	if c.MemberName(t.Context(), "chat7", 1) != "A" || c.MemberName(t.Context(), "chat8", 1) != "" {
-		t.Fatal("wrong membership")
-	}
-	for _, id := range []int64{2, 3, 4, 5, 42} {
-		if c.MemberName(t.Context(), "chat7", id) != "" {
-			t.Fatal("unexpected recipient", id)
-		}
-	}
-}
-
-func TestMemberLookupLeavesSendSlot(t *testing.T) {
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprint(w, `{"result":[{"id":1,"name":"A","active":true,"type":"user"}]}`)
-	}))
-	defer server.Close()
-	c, err := New(server.URL+"/rest/1/test/", "test", 42)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.http.Transport = server.Client().Transport
-	c.gap = 100 * time.Millisecond
-	if c.MemberName(t.Context(), "chat7", 1) != "A" {
-		t.Fatal("member not found")
-	}
-	if next := c.ReserveSend(Outgoing{DialogID: "chat7"}); !next.IsZero() {
-		t.Fatal("lookup consumed the send slot")
-	}
-}
-
-func TestSendGapSkipsCooldownAndHonorsCancellation(t *testing.T) {
-	c := &Client{portalLimits: &portalLimits{gap: time.Second, next: time.Now().Add(time.Minute)}}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if err := c.waitSendGap(ctx); err != nil || time.Until(c.ReserveSend(Outgoing{})) < 30*time.Second {
-		t.Fatal("long cooldown should stay with the outbox")
-	}
-	c.next = time.Now().Add(c.gap)
-	if !errors.Is(c.waitSendGap(ctx), context.Canceled) || c.ReserveSend(Outgoing{}).IsZero() {
-		t.Fatal("cancelled wait consumed or cleared a slot")
-	}
-}
-
-func TestMemberLookupRateLimit(t *testing.T) {
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Retry-After", "60")
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = io.WriteString(w, `{"error":"QUERY_LIMIT_EXCEEDED"}`)
-	}))
-	defer server.Close()
-	c, err := New(server.URL+"/rest/1/test/", "test", 42)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.http.Transport = server.Client().Transport
-	if c.MemberName(t.Context(), "chat7", 1) != "" || time.Until(c.ReserveSend(Outgoing{DialogID: "chat7"})) < 30*time.Second {
-		t.Fatal("expected plain text and a deferred send")
 	}
 }

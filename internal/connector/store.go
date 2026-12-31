@@ -24,7 +24,6 @@ import (
 type Transport interface {
 	Validate(context.Context) error
 	Fetch(context.Context, int64, int) (bitrix24.Page, error)
-	MemberName(context.Context, string, int64) string
 	ReserveSend(bitrix24.Outgoing) time.Time
 	SendReserved(context.Context, bitrix24.Outgoing) (int64, error)
 }
@@ -94,35 +93,6 @@ type change struct {
 	due *time.Time
 }
 
-// Keep the dialog JSON layout independent of how the queue groups messages.
-// Single inputs have no More field. QueueStats reads the same layout.
-type storedRequest struct {
-	queuedMessage
-	More        []queuedMessage `json:",omitempty"`
-	WaitForEnd  bool            `json:",omitempty"`
-	Transferred bool
-}
-
-func (r request) MarshalJSON() ([]byte, error) {
-	if len(r.Messages) == 0 {
-		return nil, errors.New("empty request")
-	}
-	return json.Marshal(storedRequest{
-		queuedMessage: r.Messages[0], More: r.Messages[1:],
-		WaitForEnd: r.WaitForEnd, Transferred: r.Transferred,
-	})
-}
-
-func (r *request) UnmarshalJSON(data []byte) error {
-	var stored storedRequest
-	if err := json.Unmarshal(data, &stored); err != nil {
-		return err
-	}
-	r.Messages = append([]queuedMessage{stored.queuedMessage}, stored.More...)
-	r.WaitForEnd, r.Transferred = stored.WaitForEnd, stored.Transferred
-	return nil
-}
-
 func (c *Connector) load(ctx context.Context, tx *dialogTx, id string) (*change, error) {
 	row, err := tx.LockDialog(ctx, db.LockDialogParams{Source: c.source, ID: id})
 	if err != nil {
@@ -185,7 +155,7 @@ func (x *change) clearProgress() error {
 }
 
 func (x *change) emit(kind, body string, reply int64) error {
-	return x.enqueue(body, &db.EnqueuePartParams{Kind: kind, ReplyID: reply})
+	return x.enqueue(body, &db.EnqueuePartParams{DeliveryID: uuid.New(), Kind: kind, ReplyID: reply})
 }
 
 func (x *change) enqueue(body string, part *db.EnqueuePartParams) error {
@@ -194,19 +164,15 @@ func (x *change) enqueue(body string, part *db.EnqueuePartParams) error {
 	if part.Kind == "progress" && x.s.LastProgress != uuid.Nil {
 		part.AgentMessageID = &x.s.LastProgress
 	}
-	for _, text := range bitrix24.Parts(body, part.MentionUserID) {
+	for _, text := range bitrix24.Parts(body) {
 		part.Body = text
 		if !bitrix24.UsesCommandAnswer(x.s.Dialog, part.CommandID) {
 			part.TemplateID = new(uuid.New())
 		}
-		seq, err := x.tx.EnqueuePart(x.ctx, *part)
-		if err != nil {
+		if err := x.tx.EnqueuePart(x.ctx, *part); err != nil {
 			return err
 		}
-		part.PreviousSeq = &seq
 		part.ReplyID = 0
-		part.MentionUserID = nil
-		part.MentionName = nil
 	}
 	return nil
 }
@@ -405,20 +371,10 @@ func (c *Connector) recover(ctx context.Context) error {
 						return err
 					}
 				}
-				// Queued requests retain the sender, even in a shared chat.
-				revoked := func(m bitrix24.Input) bool { return c.Routes.Resolve(m.Dialog, m.Author) != w }
-				excluded := func(h record) bool {
-					return h.Role == "discussion" && (!w.GroupContext || revoked(bitrix24.Input{Dialog: s.Dialog, Author: h.Author}))
+				if err := x.recoverPending(w); err != nil {
+					return err
 				}
-				if p := s.Pending; p != nil {
-					contextRevoked := slices.ContainsFunc(p.ContextAuthors, func(id int64) bool {
-						return !w.AllowsAuthor(s.Dialog, id)
-					})
-					if err := x.recoverPending(p, w, revoked, contextRevoked); err != nil {
-						return err
-					}
-				}
-				s.recheckAccess(w, revoked, excluded)
+				s.recheckAccess(w)
 				if s.active() {
 					c.recoveredRuns[s.Run] = true
 				}
@@ -433,14 +389,19 @@ func (c *Connector) recover(ctx context.Context) error {
 	}
 }
 
-func (x *change) recoverPending(p *submission, w *config.Workflow, revoked func(bitrix24.Input) bool, contextRevoked bool) error {
-	accessChanged := contextRevoked || p.Request.any(revoked)
+func (x *change) recoverPending(w *config.Workflow) error {
+	s := &x.s
+	p := s.Pending
+	if p == nil {
+		return nil
+	}
+	revoked := func(id int64) bool { return !w.AllowsAuthor(s.Dialog, id) }
+	accessChanged := slices.ContainsFunc(p.ContextAuthors, revoked) || p.Request.any(func(m bitrix24.Input) bool { return revoked(m.Author) })
 	// A dispatched operation must keep its original body and idempotency key.
 	rebuild := p.Unsent && w.ContextTokens < p.ContextTokens
 	if !accessChanged && p.Version == w.Version && !rebuild {
 		return nil
 	}
-	s := &x.s
 	s.Pending = nil
 	switch {
 	case p.Unsent:
@@ -456,7 +417,7 @@ func (x *change) recoverPending(p *submission, w *config.Workflow, revoked func(
 		if !accessChanged {
 			return x.emit("notice", x.c.messages.Text("settings"), 0)
 		}
-		if p.Request.any(func(m bitrix24.Input) bool { return !revoked(m) }) {
+		if p.Request.any(func(m bitrix24.Input) bool { return !revoked(m.Author) }) {
 			return x.emit("notice", x.c.messages.Text("access_changed"), 0)
 		}
 	}

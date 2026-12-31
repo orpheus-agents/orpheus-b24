@@ -1343,6 +1343,26 @@ func TestQueuedBatchRetainsAllowedEdits(t *testing.T) {
 	}
 }
 
+func TestAccessChangeCarriesDiscussionAcrossRemovedBatches(t *testing.T) {
+	w := loadRoutes(t, "bitrix24:", supervisorSettings, "files:", "group_context: true\nfiles:", "[1,2]", "[1]").ByID["support"]
+	s := state{Dialog: "chat7", budget: w.ContextTokens}
+	for i, id := range []int64{2, 2, 1} {
+		s.Queue = append(s.Queue, single(queuedMessage{
+			Input:   bitrix24.Input{ID: int64(i + 10), Author: id, Dialog: s.Dialog},
+			Context: []record{{Role: "discussion", Author: 1, ID: int64(i + 1)}, {Role: "discussion", Author: 2, ID: 99}},
+		}))
+	}
+	s.recheckAccess(w)
+	s.recheckAccess(w)
+	if len(s.Queue) != 1 || s.Queue[0].Messages[0].Input.ID != 12 {
+		t.Fatal("lost the permitted request or retained a revoked one")
+	}
+	got := s.Queue[0].Messages[0].Context
+	if len(got) != 3 || got[0].ID != 1 || got[1].ID != 2 || got[2].ID != 3 {
+		t.Fatal("missing, duplicated or misordered discussion", got)
+	}
+}
+
 func TestFollowRetainsPermittedDiscussion(t *testing.T) {
 	for _, outcome := range []string{"delivered", "transferred", "all-revoked"} {
 		t.Run(outcome, func(t *testing.T) {
@@ -1556,318 +1576,33 @@ func TestBatchClarificationSingleReceipt(t *testing.T) {
 	}))
 }
 
-func TestMentionClarificationAuthor(t *testing.T) {
-	for _, tc := range []string{"delivered", "discussion", "rejected", "pending", "withdrawn", "other-run"} {
-		t.Run(tc, func(t *testing.T) {
-			ctx := t.Context()
-			c, b := fixture(t, nil)
-			sid, rid := uuid.New(), uuid.New()
-			runningTask(t, c, sid, rid, event(2, 1, "more"))
-			must(t, c.step(ctx, first))
-			const raw = "[USER=2]B[/USER], ready"
-			must(t, c.update(ctx, first, func(x *change) error {
-				p := x.s.Pending
-				if tc == "discussion" {
-					p.Request.Messages[0].Context = []record{{Role: "discussion", ID: 3, Author: 2, Name: "B"}}
-				} else {
-					p.Request.Messages = append(p.Request.Messages, queuedMessage{Input: bitrix24.Input{ID: 3, Author: 2, Name: "B"}})
-				}
-				x.s.accept(p, api.Accepted{SessionID: sid, RunID: rid, MessageID: uuid.New()})
-				f := &x.s.Follow[0]
-				f.Delivery = api.MessageDeliveryStatusDelivered
-				switch tc {
-				case "rejected":
-					f.Delivery = api.MessageDeliveryStatusRejected
-				case "pending":
-					f.Delivery = ""
-				case "withdrawn":
-					f.Withdrawn = true
-				case "other-run":
-					f.Op.RunID = uuid.New()
-				}
-				return x.complete(api.Run{ID: rid, SessionID: sid, Status: api.RunStatusCompleted, FinalMessage: &api.Message{Text: raw}})
-			}))
-			b.memberName = func(string, int64) string { return "B" }
-			sent, err := c.dispatch(ctx)
-			must(t, err)
-			want := "B, ready"
-			if tc == "delivered" || tc == "discussion" {
-				want = raw
-			}
-			if !sent || (<-b.sent).Text != want {
-				t.Fatal("wrong mention for clarification author")
-			}
-		})
-	}
-}
-
-func TestPromotedMention(t *testing.T) {
-	const raw = "[USER=1]Tester[/USER], ready"
-	for _, tc := range []struct{ name, member, want string }{
-		{"verified", "Tester", raw},
-		{"left", "", "Tester, ready"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			c, b := fixture(t, nil)
-			c.Routes.ByID["support"].Commentary = true
-			sid, rid := uuid.New(), uuid.New()
-			runningTask(t, c, sid, rid)
-			m := api.Message{ID: uuid.New(), SessionID: sid, RunID: rid, Role: api.Assistant, Kind: new(api.Progress), Text: "working"}
-			must(t, c.update(ctx, first, func(x *change) error {
-				x.s.History[0].Name = "Tester"
-				if err := x.messageUpdate(m); err != nil {
-					return err
-				}
-				m.ID, m.Text = uuid.New(), raw
-				return x.messageUpdate(m)
-			}))
-			sent, err := c.dispatch(ctx)
-			must(t, err)
-			if !sent || (<-b.sent).Text != "working" {
-				t.Fatal("missing ordinary progress")
-			}
-			if sent, err := c.dispatch(ctx); err != nil || sent {
-				t.Fatal("published the addressed reply as progress", err)
-			}
-			must(t, c.recover(ctx))
-			m.Kind = new(api.Answer)
-			must(t, c.update(ctx, first, func(x *change) error {
-				return x.complete(api.Run{ID: rid, SessionID: sid, Status: api.RunStatusCompleted, FinalMessage: &m})
-			}))
-			b.memberName = func(string, int64) string { return tc.member }
-			sent, err = c.dispatch(ctx)
-			must(t, err)
-			if !sent {
-				t.Fatal("missing final answer")
-			}
-			if got := <-b.sent; got.Text != tc.want || got.ReplyID != 1 {
-				t.Fatalf("unexpected final answer: %+v", got)
-			}
-			if sent, err := c.dispatch(ctx); err != nil || sent {
-				t.Fatal("duplicate final answer", err)
-			}
-		})
-	}
-}
-
-func TestPersonalMention(t *testing.T) {
-	c, b := fixture(t, nil)
-	ctx := t.Context()
-	must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 2, Events: []bitrix24.Event{event(1, 1, "question")}}))
-	const raw = "[USER=1]Tester[/USER], ready"
-	const plain = "Tester, ready"
-	for _, tc := range []struct {
-		label, text, member, want string
-	}{
-		{"verified", raw, "Tester", raw},
-		{"left", raw, "", plain},
-		{"renamed", raw, "Other", plain},
-		{"shorter name", raw, "Test", plain},
-		{"longer name", raw, "Tester, ready", plain},
-		{"wrong label", "[USER=1]Other[/USER], ready", "Tester", "Other, ready"},
-		{"unknown", "[USER=2]Tester[/USER], ready", "Tester", plain},
-		{"revoked", "[USER=3]Tester[/USER], ready", "Tester", plain},
-		{"mass", "[USER=all]All[/USER]", "Tester", "［USER=all]All［/USER]"},
-		{"quoted", "> " + raw, "Tester", "> ［USER=1]Tester［/USER], ready"},
-		{"inert", "［USER=1]Tester［/USER], ready", "Tester", "［USER=1]Tester［/USER], ready"},
-		{"escaped", "\\" + raw, "Tester", "［USER=1]Tester［/USER], ready"},
-		{"code", "`" + raw + "`", "Tester", "[code]［USER=1]Tester［/USER], ready[/code]"},
-		{"second", raw + " [USER=1]Tester[/USER]", "Tester", raw + " ［USER=1]Tester［/USER]"},
-	} {
-		t.Run(tc.label, func(t *testing.T) {
-			b.memberName = func(dialog string, id int64) string {
-				if dialog != "chat7" || id != 1 {
-					t.Fatal("unapproved lookup", dialog, id)
-				}
-				return tc.member
-			}
-			must(t, c.update(ctx, first, func(x *change) error {
-				x.s.History = []record{{Author: 1, Name: "Tester", Role: "previous_request"}, {Author: 3, Name: "Tester", Role: "discussion"}}
-				return x.complete(api.Run{Status: api.RunStatusCompleted, FinalMessage: &api.Message{Text: tc.text}})
-			}))
-			sent, err := c.dispatch(ctx)
-			must(t, err)
-			if !sent {
-				t.Fatal("missing answer")
-			}
-			if got := (<-b.sent).Text; got != tc.want {
-				t.Errorf("%q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestMentionNamePreservesMarkdownPunctuation(t *testing.T) {
+func TestGroupReplyUsesPlainNames(t *testing.T) {
 	ctx := t.Context()
 	c, b := fixture(t, nil)
-	const name = "Tester _Support_"
-	const tag = "[USER=1]" + name + "[/USER]"
-	must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 2, Events: []bitrix24.Event{groupPost(1, 1, name, "[USER=42]Bot[/USER] question")}}))
-	b.memberName = func(string, int64) string { return name }
-	for _, suffix := range []string{", ", " ", "\n\n"} {
-		must(t, c.update(ctx, first, func(x *change) error {
-			x.s.History = []record{{Author: 1, Name: name, Role: "previous_request"}}
-			return x.complete(api.Run{Status: api.RunStatusCompleted, FinalMessage: &api.Message{Text: tag + suffix + "**ready**"}})
-		}))
-		sent, err := c.dispatch(ctx)
-		must(t, err)
-		if !sent || (<-b.sent).Text != tag+suffix+"[b]ready[/b]" {
-			t.Errorf("lost recipient name or formatting after %q", suffix)
-		}
-	}
-}
-
-func TestMentionRechecksAccessOnRetry(t *testing.T) {
-	c, b := fixture(t, nil)
-	ctx := t.Context()
-	must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 2, Events: []bitrix24.Event{event(1, 1, "question")}}))
-	const raw = "[USER=1]Tester[/USER], ready"
+	c.Routes.ByID["support"].Commentary = true
+	sid, rid := uuid.New(), uuid.New()
+	runningTask(t, c, sid, rid)
+	m := api.Message{ID: uuid.New(), SessionID: sid, RunID: rid, Role: api.Assistant, Kind: new(api.Progress), Text: "[USER=1]Tester[/USER]"}
 	must(t, c.update(ctx, first, func(x *change) error {
-		x.s.History = []record{{Author: 1, Name: "Tester", Role: "previous_request"}}
-		return x.complete(api.Run{Status: api.RunStatusCompleted, FinalMessage: &api.Message{Text: raw}})
+		x.s.History[0].Name = "Tester"
+		return x.messageUpdate(m)
 	}))
-	b.memberName = func(string, int64) string { return "Tester" }
-	b.sendErr = &bitrix24.Error{Status: 429, Retry: time.Second}
 	sent, err := c.dispatch(ctx)
 	must(t, err)
-	if !sent {
-		t.Fatal("no first attempt")
+	if !sent || (<-b.sent).Text != "［USER=1]Tester［/USER]" {
+		t.Fatal("progress must show the tag as inert text")
 	}
-	original := <-b.sent
-	if original.Text != raw {
-		t.Fatal(original.Text)
-	}
-	c.Routes = loadRoutes(t, "allowed_user_ids: [1,2]", "allowed_user_ids: [2]")
-	b.sendErr = nil
-	b.memberName = func(string, int64) string { t.Fatal("looked up revoked user"); return "" }
-	_, err = c.DB.Exec(ctx, "UPDATE b24_outbox SET due=now()")
-	must(t, err)
+	m.ID, m.Kind, m.Text = uuid.New(), new(api.Answer), "[USER=1]Tester[/USER], **ready** [USER=all]all[/USER]"
+	must(t, c.update(ctx, first, func(x *change) error {
+		return x.complete(api.Run{ID: rid, SessionID: sid, Status: api.RunStatusCompleted, FinalMessage: &m})
+	}))
 	sent, err = c.dispatch(ctx)
 	must(t, err)
 	if !sent {
-		t.Fatal("no retry")
+		t.Fatal("missing group reply")
 	}
-	if retry := <-b.sent; retry.Text != "Tester, ready" || retry.TemplateID != original.TemplateID {
-		t.Fatal(retry)
-	}
-}
-
-func TestMentionLookupBeforeReservation(t *testing.T) {
-	for _, scenario := range []string{"reset", "cooldown", "send"} {
-		t.Run(scenario, func(t *testing.T) {
-			ctx := t.Context()
-			c, b := fixture(t, nil)
-			must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 2, Events: []bitrix24.Event{event(1, 1, "question")}}))
-			const text = "[USER=1]Tester[/USER], ready"
-			must(t, c.update(ctx, first, func(x *change) error {
-				x.s.History = []record{{Author: 1, Name: "Tester", Role: "previous_request"}}
-				return x.complete(api.Run{Status: api.RunStatusCompleted, FinalMessage: &api.Message{Text: text}})
-			}))
-			checked := false
-			b.memberName = func(dialog string, id int64) string {
-				checked = true
-				var valid bool
-				must(t, c.DB.QueryRow(ctx, "SELECT requester=0 AND mention_user_id=1 AND attempts=0 AND status='queued' FROM b24_outbox").Scan(&valid))
-				if !valid {
-					t.Fatal("lookup after dispatch or wrong recipient")
-				}
-				if scenario == "reset" {
-					short, cancel := context.WithTimeout(ctx, 2*time.Second)
-					defer cancel()
-					must(t, c.ingest(short, 2, bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{command(2, "new")}}))
-				}
-				return "Tester"
-			}
-			b.reserve = func() time.Time {
-				if !checked || scenario == "reset" {
-					t.Fatal("wrong send reservation")
-				}
-				if scenario == "cooldown" {
-					return time.Now().Add(time.Minute)
-				}
-				return time.Time{}
-			}
-			sent, err := c.dispatch(ctx)
-			must(t, err)
-			if !checked || sent != (scenario == "send") || !sent && len(b.sent) != 0 {
-				t.Fatalf("checked=%v sent=%v", checked, sent)
-			}
-			if sent && (<-b.sent).Text != text {
-				t.Fatal("missing mention")
-			}
-			if scenario == "cooldown" {
-				var waiting bool
-				must(t, c.DB.QueryRow(ctx, "SELECT attempts=0 AND status='queued' AND due>now() FROM b24_outbox").Scan(&waiting))
-				if !waiting {
-					t.Fatal("a delayed lookup consumed a delivery attempt")
-				}
-				expectSample(t, samples(t, c), "delivery_attempts_total", "0")
-			}
-		})
-	}
-}
-
-func TestThrottledMemberLookupFallsBackAfterRestart(t *testing.T) {
-	ctx := t.Context()
-	c, b := fixture(t, nil)
-	must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 2, Events: []bitrix24.Event{event(1, 1, "question")}}))
-	must(t, c.update(ctx, first, func(x *change) error {
-		x.s.History = []record{{Author: 1, Name: "Tester", Role: "previous_request"}}
-		return x.complete(api.Run{Status: api.RunStatusCompleted, FinalMessage: &api.Message{Text: "[USER=1]Tester[/USER], ready"}})
-	}))
-	// A 429 from Chat.User.list starts a global cooldown before reservation.
-	b.memberName = func(string, int64) string {
-		b.reserve = func() time.Time { return time.Now().Add(time.Minute) }
-		return ""
-	}
-	if sent, err := c.dispatch(ctx); err != nil || sent {
-		t.Fatal("sent during cooldown", err)
-	}
-	var template string
-	must(t, c.DB.QueryRow(ctx, "SELECT template_id::text FROM b24_outbox WHERE attempts=0 AND due>now()").Scan(&template))
-	_, err := c.DB.Exec(ctx, "UPDATE b24_outbox SET due=now()")
-	must(t, err)
-	must(t, c.recover(ctx))
-	b.reserve = nil
-	sent, err := c.dispatch(ctx)
-	must(t, err)
-	if !sent {
-		t.Fatal("membership check repeatedly deferred the answer")
-	}
-	if got := <-b.sent; got.Text != "Tester, ready" || got.TemplateID != template {
-		t.Fatal("unexpected fallback", got)
-	}
-}
-
-func TestMentionOnlyOnFirstPart(t *testing.T) {
-	c, b := fixture(t, nil)
-	raw := "[USER=1]Tester[/USER], " + strings.Repeat("ё", 20000)
-	ctx := t.Context()
-	must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{command(1, "help"), event(2, 1, "question")}}))
-	must(t, c.update(ctx, first, func(x *change) error {
-		x.s.History = []record{{Author: 1, Name: "Tester", Role: "previous_request"}}
-		return x.complete(api.Run{Status: api.RunStatusCompleted, FinalMessage: &api.Message{Text: raw}})
-	}))
-	var rows string
-	must(t, c.DB.QueryRow(ctx, `SELECT string_agg(kind||'/'||requester||'/'||coalesce(mention_user_id,0), ',' ORDER BY seq) FROM b24_outbox`).Scan(&rows))
-	if rows != "command/1/0,answer/0/1,answer/0/0" {
-		t.Fatal(rows)
-	}
-	b.memberName = func(string, int64) string { return "Tester" }
-	var parts []string
-	for range 3 {
-		sent, err := c.dispatch(ctx)
-		must(t, err)
-		if !sent {
-			t.Fatal("missing message")
-		}
-		if m := <-b.sent; m.CommandID == 0 {
-			parts = append(parts, m.Text)
-		}
-	}
-	if len(parts) != 2 || len([]rune(parts[0])) != 20000 || strings.Join(parts, "") != raw {
-		t.Fatal("mention or body lost during splitting")
+	if got := <-b.sent; got.ReplyID != 1 || got.Text != "［USER=1]Tester［/USER], [b]ready[/b] ［USER=all]all［/USER]" {
+		t.Fatal("lost name, formatting or reply target", got)
 	}
 }
 
