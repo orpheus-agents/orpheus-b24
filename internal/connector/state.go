@@ -269,12 +269,15 @@ func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalo
 	}
 	reusable := s.reusable(w)
 	if s.active() {
-		if count > 0 && !canImport && !req.WaitForEnd {
-			// Persist this batch before a reload can change the grouping window.
-			req.WaitForEnd = true
-			s.Queue = slices.Replace(s.Queue, 0, take, req)
-		}
-		if !reusable || s.Status != api.RunStatusRunning || s.Stopped || count > 0 && req.WaitForEnd {
+		canContinue := reusable && !s.Stopped
+		if !canContinue || s.Status != api.RunStatusRunning || count > 0 && (!canImport || req.WaitForEnd) {
+			if count > 0 && !req.WaitForEnd {
+				// Freeze the batch across reloads. A starting run can still
+				// receive it once the sandbox is ready.
+				starting := s.Status == api.RunStatusAccepted || s.Status == api.RunStatusStarting
+				req.WaitForEnd = !starting || !canContinue || !canImport
+				s.Queue = slices.Replace(s.Queue, 0, take, req)
+			}
 			return nil, "", 0
 		}
 	} else if !reusable {

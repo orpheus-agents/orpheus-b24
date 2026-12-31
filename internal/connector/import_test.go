@@ -47,7 +47,7 @@ func TestImportPendingTracksReset(t *testing.T) {
 }
 
 func TestFileBatchAcrossReloadBeforePost(t *testing.T) {
-	for _, stage := range []string{"imported", "disabled"} {
+	for _, stage := range []string{"imported", "disabled", "finalizing", "cancelling", "starting"} {
 		t.Run(stage, func(t *testing.T) {
 			ctx := t.Context()
 			c, _ := fixture(t, nil)
@@ -56,8 +56,13 @@ func TestFileBatchAcrossReloadBeforePost(t *testing.T) {
 			file.Data = []byte(strings.Replace(string(file.Data), `"params":[]`, `"params":{"FILE_ID":[19]}`, 1))
 			runningTask(t, c, sid, rid, file, groupPost(3, 1, "A", "[USER=42]Bot[/USER] caption"),
 				groupPost(4, 2, "B", "[USER=42]Bot[/USER] later"))
-			if stage == "imported" {
+			if stage != "disabled" {
 				c.Box = &sandbox.Access{}
+			}
+			if stage == "finalizing" || stage == "cancelling" || stage == "starting" {
+				must(t, c.update(ctx, first, func(x *change) error {
+					return x.runUpdate(api.Run{ID: rid, SessionID: sid, Status: api.RunStatus(stage)})
+				}))
 			}
 			c.Routes.Chat("chat7").BatchWindow = time.Second
 			must(t, c.step(ctx, first))
@@ -75,16 +80,33 @@ func TestFileBatchAcrossReloadBeforePost(t *testing.T) {
 			c.Routes = loadRoutes(t) // Reload with a zero batch window.
 			must(t, c.recover(ctx))
 			must(t, c.update(ctx, first, func(x *change) error {
-				if stage == "disabled" && (x.s.Pending != nil || len(x.s.Queue) != 2 || !x.s.Queue[0].WaitForEnd || len(x.s.Queue[0].Messages) != 2) {
-					t.Fatal("lost deferred file batch on reload")
+				if stage != "imported" {
+					if x.s.Pending != nil || len(x.s.Queue) != 2 || len(x.s.Queue[0].Messages) != 2 {
+						t.Fatal("lost deferred file batch on reload")
+					}
+					if x.s.Queue[0].WaitForEnd != (stage != "starting") {
+						t.Fatal("wrong run selected for file batch")
+					}
+				}
+				if stage == "starting" {
+					return x.runUpdate(api.Run{ID: rid, SessionID: sid, Status: api.RunStatusRunning})
 				}
 				return x.runUpdate(api.Run{ID: rid, SessionID: sid, Status: api.RunStatusCompleted})
 			}))
 			must(t, c.step(ctx, first))
 			must(t, c.update(ctx, first, func(x *change) error {
 				p := x.s.Pending
-				if p == nil || p.Op.RunID != uuid.Nil || len(x.s.Queue) != 1 || !x.s.Queue[0].contains(4, 2) {
+				if p == nil || len(x.s.Queue) != 1 || !x.s.Queue[0].contains(4, 2) {
 					t.Fatal("deferred batch changed queue order")
+				}
+				if stage == "starting" {
+					if p.Op.RunID != rid || p.Import == nil || len(p.Request.Messages) != 2 {
+						t.Fatal("starting run did not receive the complete clarification")
+					}
+					return nil
+				}
+				if p.Op.RunID != uuid.Nil {
+					t.Fatal("submitted to the finished run")
 				}
 				var run api.CreateRun
 				must(t, json.Unmarshal(p.Op.Body, &run))

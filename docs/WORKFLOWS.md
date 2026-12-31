@@ -210,7 +210,8 @@ before the clarification POST, the connector stops any ongoing transfer
 and requeues the unsent batch once. The file and caption stay together
 even if the import finished and a reload changed the batch window.
 Set `AGENTBOX_API_URL` for a custom endpoint.
-Connecting may extend the sandbox lifetime. Without the key or if the import
-fails, the connector saves the batch as one queue entry for the next run.
-Edits and reloads keep the file and its related messages together.
-Later requests stay behind them.
+Connecting may extend the sandbox lifetime. The connector saves a deferred
+file batch as one queue entry, even across edits and reloads. A starting
+run can accept it once ready. If the run is ending, the key is missing or
+the import fails, the batch waits for the next run. Later requests stay
+behind it.
