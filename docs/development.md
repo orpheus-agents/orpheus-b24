@@ -33,6 +33,12 @@ temporary directory and fails on a diff.
 Add numbered Goose migrations in `migrations/`. Test both directions
 with `make test` on disposable PostgreSQL. See [migration rules](../AGENTS.md#database-and-migrations).
 
+When changing dispatch order or the predecessor lookup, compare
+`EXPLAIN (ANALYZE, BUFFERS)` for `NextDelivery` before and after the change.
+Use a backlog with queued, sending, sent and promoted parts. Check that
+the scan stops at the first eligible part without sorting the queue and
+that the predecessor lookup stays within one dialog.
+
 ## Test against Orpheus
 
 Use an isolated local API without a worker, with the `default` profile and

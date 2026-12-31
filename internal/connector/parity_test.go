@@ -813,11 +813,18 @@ func TestBatchWaitsForPollAfterDeadline(t *testing.T) {
 		groupPost(2, 2, "B", "[USER=42]Bot[/USER] second"),
 	}}))
 	waiting()
-	_, err := c.poll(ctx) // An empty final page also closes the window.
-	must(t, err)
+	// A second request can still carry the cutoff timestamp after a final poll.
+	cutoff := started.Add(time.Second)
+	must(t, c.savePage(ctx, 3, bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{}}, cutoff.Add(100*time.Millisecond)))
+	waiting()
+	must(t, c.savePage(ctx, 3, bitrix24.Page{NextOffset: 4, Events: []bitrix24.Event{
+		groupPost(3, 2, "B", "[USER=42]Bot[/USER] at cutoff"),
+	}}, cutoff.Add(900*time.Millisecond)))
+	waiting()
+	must(t, c.savePage(ctx, 4, bitrix24.Page{NextOffset: 4, Events: []bitrix24.Event{}}, cutoff.Add(time.Second)))
 	must(t, c.step(ctx, first))
 	must(t, c.update(ctx, first, func(x *change) error {
-		if x.s.Pending == nil || len(x.s.Pending.Request.Messages) != 2 || len(x.s.Queue) != 0 {
+		if x.s.Pending == nil || len(x.s.Pending.Request.Messages) != 3 || len(x.s.Queue) != 0 {
 			t.Fatal("split requests across polls")
 		}
 		return nil

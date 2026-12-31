@@ -48,7 +48,7 @@ func TestMigrationRoundTrip(t *testing.T) {
 		direction string
 		version   int
 	}{
-		{"up", 5}, {"up", 5}, {"down", 4}, {"down", 3}, {"down", 2}, {"down", 1}, {"down", 0}, {"up", 5},
+		{"up", 6}, {"up", 6}, {"down", 5}, {"down", 4}, {"down", 3}, {"down", 2}, {"down", 1}, {"down", 0}, {"up", 6},
 	} {
 		if err := Run(ctx, db, step.direction); err != nil {
 			t.Fatal(step.direction, err)
@@ -57,7 +57,10 @@ func TestMigrationRoundTrip(t *testing.T) {
 		if err := db.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil || version != step.version {
 			t.Fatalf("%s: version %d, want %d: %v", step.direction, version, step.version, err)
 		}
-		for name, since := range map[string]int{"b24_occupied_slots": 4, "b24_progress_parts": 5} {
+		for name, since := range map[string]int{
+			"b24_occupied_slots": 4, "b24_progress_parts": 5,
+			"b24_delivery_order": 6, "b24_dialog_order": 6,
+		} {
 			var indexed bool
 			if err := db.QueryRow(ctx, "SELECT EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass($1) AND indisvalid)", name).Scan(&indexed); err != nil || indexed != (step.version >= since) {
 				t.Fatalf("%s at version %d: valid=%t, err=%v", name, step.version, indexed, err)
@@ -94,7 +97,7 @@ func TestUpPreservesVersionedQueue(t *testing.T) {
 	if err := Run(ctx, db, "up"); err != nil {
 		t.Fatal(err)
 	}
-	for range 4 {
+	for range 5 {
 		if err := Run(ctx, db, "down"); err != nil {
 			t.Fatal(err)
 		}

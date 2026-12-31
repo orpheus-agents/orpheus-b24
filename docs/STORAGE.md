@@ -26,8 +26,9 @@ skip the initial migration. From v0.2.0, `migrate up` adds the agent
 message ID and final answer order (migration 2), then the mention target's
 ID and name (migration 3). Migrations 4 and 5 build partial indexes
 concurrently to count occupied workflow slots and find progress messages
-by agent message ID. Existing queued messages keep their
-delivery IDs and have no mention target.
+by agent message ID. Migration 6 indexes the final delivery order per bot
+and per dialog. Existing queued messages keep their delivery IDs and have
+no mention target.
 
 **Running `migrate down` rolls back one version. Reverting the first
 migration drops all three connector tables and their data.**

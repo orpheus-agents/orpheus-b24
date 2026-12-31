@@ -91,9 +91,10 @@ Default settings require a mention or reply and omit group discussion.
 
 The window starts at the first request. The default `0s` submits immediately.
 A positive duration groups consecutive requests into one run. The connector
-includes messages at the cutoff and waits for a later event or a final
-page fetched after the cutoff. Intermediate pages without timestamps
-leave the window open.
+includes messages at the cutoff. Bitrix24 can timestamp messages to the
+second, so the connector waits for a later event or a final page fetched
+after the entire cutoff second. Intermediate pages without timestamps leave
+the window open.
 During a run the batch becomes one clarification with one
 receipt. If the requests alone exceed the size limit, the bot rejects the
 whole batch and sends one notice.

@@ -308,10 +308,10 @@ func (c *Connector) savePage(ctx context.Context, offset int64, p bitrix24.Page,
 				return err
 			}
 		}
-		// Only the last page proves we have caught up to the poll time.
-		// With more pages, an undated page cannot advance the cutoff.
+		// A later message can still carry the poll's whole-second timestamp.
+		// With more pages, only a dated event can advance the cutoff.
 		if !p.HasMore {
-			through = fetchStart.UnixNano()
+			through = fetchStart.Truncate(time.Second).UnixNano() - 1
 		} else if through > 0 {
 			through = min(through-1, fetchStart.UnixNano())
 		}
