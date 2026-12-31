@@ -77,9 +77,8 @@ func (c *Connector) checkOwnership(ctx context.Context) error {
 	return nil
 }
 
-func (c *Connector) Run(parent context.Context) error {
-	ctx, cancel := context.WithCancelCause(parent)
-	defer cancel(nil)
+// Run retries transient startup failures on the initial configuration.
+func (c *Connector) Run(ctx context.Context) error {
 	for {
 		retry, err := c.Core.CheckWorkflows(ctx, c.Routes)
 		if !retry {
@@ -97,6 +96,13 @@ func (c *Connector) Run(parent context.Context) error {
 	if err := c.waitForBot(ctx, 5*time.Second); err != nil {
 		return err
 	}
+	return c.RunValidated(ctx)
+}
+
+// RunValidated starts workers after the catalog and bot checks have passed.
+func (c *Connector) RunValidated(parent context.Context) error {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
 	if err := c.checkOwnership(ctx); err != nil {
 		return err
 	}

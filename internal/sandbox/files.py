@@ -45,8 +45,14 @@ def import_files(manifest, workspace, stream):
     for item in manifest["files"]:
         mid, fid = int(item["message_id"]), int(item["file_id"])
         header = stream.read(8)
-        size = int.from_bytes(header, "big")
-        if len(header) != 8 or size > min(remaining, manifest["max_file"]):
+        if len(header) != 8:
+            raise ValueError("incomplete input header")
+        size = int.from_bytes(header, "big", signed=True)
+        if size == -1:
+            reason = "file or batch limit exceeded" if remaining else "batch limit exceeded"
+            results.append(dict(message_id=mid, file_id=fid, skipped=reason))
+            continue
+        if size < 0 or size > min(remaining, manifest["max_file"]):
             raise ValueError("invalid input size")
         data = stream.read(size)
         if len(data) != size:

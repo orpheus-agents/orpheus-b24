@@ -41,8 +41,10 @@ Keep the system listener private. `LISTEN_ADDR` defaults to `127.0.0.1:8080`.
 startup and shutdown and 200 after recovery. A process may be ready even
 if the latest poll failed.
 
-Readiness requires every configured bot. SIGHUP validates the whole
-replacement set before stopping old pollers, then resumes from PostgreSQL.
+Readiness requires every configured bot. On SIGHUP the connector checks
+the catalog and bots once, while the old pollers are still running.
+After a successful check and lock reservation, the new pollers resume
+from PostgreSQL without repeating the API checks.
 Wait for delivery and cancellation before removing a bot. A removed bot's
 records stay in the database. A fatal bot error stops the shared process.
 

@@ -3,6 +3,7 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -38,21 +39,46 @@ func TestImportReceipt(t *testing.T) {
 }
 
 func TestImportProtocol(t *testing.T) {
-	m := Manifest{MaxFile: 4, MaxBatch: 5, Files: []File{{ID: 1}, {ID: 2}}}
+	m := Manifest{MaxFile: 4, MaxBatch: 5, Files: []File{{ID: 1}, {ID: 2}, {ID: 3}, {ID: 4}, {ID: 5}}}
 	var out bytes.Buffer
 	write := func(_ context.Context, b []byte) (int, error) { return out.Write(b) }
 	get := func(_ context.Context, id, limit int64) ([]byte, error) {
-		if id == 2 && limit != 1 {
-			t.Fatal("batch limit not applied")
+		switch id {
+		case 1:
+			return nil, &http.MaxBytesError{Limit: limit}
+		case 3:
+			if limit != 1 {
+				t.Fatal("batch limit not applied")
+			}
+		case 4:
+			return []byte("x"), nil
+		case 5:
+			t.Fatal("downloaded after exhausting batch limit")
 		}
 		return []byte("test"), nil
 	}
-	if transfer(t.Context(), m, get, func() bool { return true }, write) == nil || out.Len() != 12 {
-		t.Fatal("oversized file sent")
+	if err := transfer(t.Context(), m, get, func() bool { return true }, write); err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []int64{-1, 4, -1, 1, -1} {
+		var size int64
+		if err := binary.Read(&out, binary.BigEndian, &size); err != nil || size != expected {
+			t.Fatal("wrong file frame", size, err)
+		}
+		if size > 0 {
+			out.Next(int(size))
+		}
+	}
+	if out.Len() != 0 {
+		t.Fatal("unexpected file bytes")
 	}
 	out.Reset()
 	if transfer(t.Context(), m, get, func() bool { return false }, write) == nil || out.Len() != 0 {
 		t.Fatal("wrote after cancellation")
+	}
+	failed := func(context.Context, int64, int64) ([]byte, error) { return nil, io.ErrUnexpectedEOF }
+	if transfer(t.Context(), m, failed, func() bool { return true }, write) == nil || out.Len() != 0 {
+		t.Fatal("accepted a failed transfer")
 	}
 }
 

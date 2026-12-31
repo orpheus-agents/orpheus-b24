@@ -174,9 +174,10 @@ hook_timeout_seconds: 120
 ```
 
 These are the default limits. Requests over the count limit trigger a notice
-without a run. Oversized files are skipped individually. Without SDK access,
-a file waits with its caption for the next run. Remove `files.service` to
-disable downloads.
+without a run. The hook skips any file that exceeds the per-file or
+remaining batch limit. During a live import the caption and other files
+still reach the active run. Without SDK access, a file waits with its
+caption for the next run. Remove `files.service` to disable downloads.
 
 ### Agent instructions for attachments
 

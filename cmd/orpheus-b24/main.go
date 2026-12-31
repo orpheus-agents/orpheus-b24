@@ -241,11 +241,12 @@ func serve(ctx context.Context, bots []*connector.Connector, reload <-chan os.Si
 	if err := locks.Reserve(ctx, bots); err != nil {
 		return err
 	}
+	start := (*connector.Connector).Run
 	for {
 		parent, stop := context.WithCancel(ctx)
 		group, running := errgroup.WithContext(parent)
 		for _, bot := range bots {
-			group.Go(func() error { return bot.Run(running) })
+			group.Go(func() error { return start(bot, running) })
 		}
 		var next []*connector.Connector
 		for next == nil && running.Err() == nil {
@@ -273,6 +274,8 @@ func serve(ctx context.Context, bots []*connector.Connector, reload <-chan os.Si
 			return err
 		}
 		bots = next
+		// The replacement passed preflight while the old pollers were live.
+		start = (*connector.Connector).RunValidated
 		locks.Retain(bots)
 		publish(bots)
 		slog.Info("reloaded workflows", "bots", len(bots))

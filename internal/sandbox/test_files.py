@@ -91,6 +91,22 @@ class HookTests(unittest.TestCase):
 
 
 class ImportTests(unittest.TestCase):
+    def test_import_skips_oversized_files(self):
+        from files import import_files
+        manifest = dict(files=[dict(message_id=7, file_id=f) for f in range(1, 6)],
+                        max_file=4, max_batch=5, batch="470e044e-d4bc-469f-84ad-67d452a85bb8")
+        skip = (-1).to_bytes(8, "big", signed=True)
+        frames = skip + (4).to_bytes(8, "big") + b"test" + skip + (1).to_bytes(8, "big") + b"x" + skip
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()) as output:
+            import_files(manifest, root, io.BytesIO(frames))
+            path = pathlib.Path(root) / ".orpheus/bitrix24" / manifest["batch"]
+            result = json.loads((path / "manifest.json").read_text())
+            self.assertEqual(output.getvalue(), "OK\n")
+            self.assertEqual([x["file_id"] for x in result if "skipped" in x], [1, 3, 5])
+            self.assertEqual([pathlib.Path(x["path"]).read_bytes() for x in result if "path" in x],
+                             [b"test", b"x"])
+            self.assertFalse((path / "7-1").exists())
+
     def test_import_needs_complete_payload(self):
         from files import import_files
         manifest = dict(files=[dict(message_id=1, file_id=2)], max_file=5, max_batch=5,
@@ -98,7 +114,7 @@ class ImportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()) as output:
             data = (4).to_bytes(8, "big") + b"test"
             path = pathlib.Path(root) / ".orpheus/bitrix24" / manifest["batch"]
-            for broken in (b"", data[:-1], data + b"x", (6).to_bytes(8, "big")):
+            for broken in (b"", data[:-1], data + b"x", (6).to_bytes(8, "big"), b"\xff", b"\xff" * 7 + b"\xfe"):
                 with self.assertRaises(ValueError):
                     import_files(manifest, root, io.BytesIO(broken))
                 self.assertFalse((path / "manifest.json").exists())

@@ -12,6 +12,7 @@ message = str(uuid.uuid4())
 state = {"posts": 0, "answers": 0, "committed": False, "replays": 0}
 published = {}
 bot_checks = 0
+second_checks = 0
 
 
 class Mock(BaseHTTPRequestHandler):
@@ -55,7 +56,7 @@ class Mock(BaseHTTPRequestHandler):
         return self.send({}, 404)
 
     def do_POST(self):
-        global bot_checks
+        global bot_checks, second_checks
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/api/v1/sessions":
             assert self.headers["Authorization"] == "Bearer mock-core"
@@ -71,6 +72,10 @@ class Mock(BaseHTTPRequestHandler):
         if data["botId"] == 457:
             assert data["botToken"] == "second"
             if self.path.endswith("Bot.get"):
+                # One preflight for the locked reload and one for the valid reload.
+                second_checks += 1
+                if second_checks > 2:
+                    return self.send({"error": "BOT_NOT_FOUND"}, 400)
                 return self.send({"result": {"bot": {"id": 457, "type": "bot", "eventMode": "fetch"}}})
             assert self.path.endswith("Event.get") and data["offset"] == 0
             return self.send({"result": {"events": [], "hasMore": False, "nextOffset": 0}})

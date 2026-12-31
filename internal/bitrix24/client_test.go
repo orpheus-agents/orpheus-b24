@@ -721,6 +721,9 @@ func TestDownloadUsesOnlyThePortal(t *testing.T) {
 			http.Redirect(w, r, "/ok", http.StatusFound)
 			return
 		}
+		if r.URL.Path == "/chunked" {
+			w.(http.Flusher).Flush()
+		}
 		_, _ = io.WriteString(w, "data")
 	}))
 	defer srv.Close()
@@ -738,9 +741,11 @@ func TestDownloadUsesOnlyThePortal(t *testing.T) {
 	if hits != 1 {
 		t.Fatal("redirect followed")
 	}
-	link = srv.URL + "/ok"
-	if _, err := c.Download(t.Context(), 9, 3); err == nil {
-		t.Fatal("size not enforced")
+	for _, link = range []string{srv.URL + "/ok", srv.URL + "/chunked"} {
+		_, err := c.Download(t.Context(), 9, 3)
+		if size, ok := errors.AsType[*http.MaxBytesError](err); !ok || size.Limit != 3 {
+			t.Fatal("missing explicit size rejection", err)
+		}
 	}
 	if data, err := c.Download(t.Context(), 9, 4); err != nil || string(data) != "data" {
 		t.Fatal(err)

@@ -423,11 +423,17 @@ func (c *Client) Download(ctx context.Context, id, limit int64) ([]byte, error) 
 		return nil, ErrUnconfirmed
 	}
 	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode != http.StatusOK || response.ContentLength > limit {
+	if response.StatusCode != http.StatusOK {
 		return nil, ErrUnconfirmed
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
-	if err != nil || int64(len(data)) > limit {
+	if response.ContentLength > limit {
+		return nil, &http.MaxBytesError{Limit: limit}
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(nil, response.Body, limit))
+	if size, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return nil, size
+	}
+	if err != nil {
 		return nil, ErrUnconfirmed
 	}
 	return data, nil

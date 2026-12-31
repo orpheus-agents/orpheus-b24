@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path"
 	"time"
@@ -97,15 +98,26 @@ func transfer(ctx context.Context, m Manifest, get Download, current func() bool
 	remaining := m.MaxBatch
 	for _, file := range m.Files {
 		limit := min(remaining, m.MaxFile)
-		if !current() {
+		if ctx.Err() != nil || !current() {
 			return ErrTransfer
 		}
-		data, err := get(ctx, file.ID, limit)
-		if err != nil || int64(len(data)) > limit || !current() {
+		// A signed length of -1 marks a skipped file. Zero is an empty file.
+		size := int64(-1)
+		var data []byte
+		if limit > 0 {
+			b, err := get(ctx, file.ID, limit)
+			if _, oversized := errors.AsType[*http.MaxBytesError](err); err != nil && !oversized {
+				return ErrTransfer
+			}
+			if err == nil && int64(len(b)) <= limit {
+				data, size = b, int64(len(b))
+			}
+		}
+		if ctx.Err() != nil || !current() {
 			return ErrTransfer
 		}
 		checked := time.Now()
-		header := binary.BigEndian.AppendUint64(nil, uint64(len(data)))
+		header := binary.BigEndian.AppendUint64(nil, uint64(size))
 		if n, err := write(ctx, header); err != nil || n != len(header) {
 			return ErrTransfer
 		}
