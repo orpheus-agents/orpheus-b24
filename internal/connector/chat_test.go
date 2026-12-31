@@ -457,8 +457,11 @@ func TestStatusKeepsOriginalLimitAcrossReload(t *testing.T) {
 	must(t, c.ingest(ctx, 2, bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{command(2, "status")}}))
 	ok, err := c.dispatch(ctx)
 	must(t, err)
-	if !ok || !strings.Contains((<-b.sent).Text, "1200 / 100000000") {
-		t.Fatal("current session inherited a future limit")
+	if !ok {
+		t.Fatal("missing status")
+	}
+	if text := (<-b.sent).Text; !strings.Contains(text, "1200 / 100000000") || !strings.Contains(text, "default") {
+		t.Fatal("lost the active profile or limit after reload", text)
 	}
 }
 

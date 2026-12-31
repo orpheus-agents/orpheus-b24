@@ -28,13 +28,9 @@ SELECT COALESCE(sum(q.messages), 0)::bigint AS pending,
        (SELECT count(*) FROM b24_outbox o WHERE o.source = sqlc.arg(source) AND o.status = 'queued')::bigint AS queued
 FROM b24_dialogs d
 CROSS JOIN LATERAL (
-    SELECT count(*) AS messages, min(received) AS oldest_ms
+    SELECT count(*) AS messages, min((msg->>'Received')::bigint) AS oldest_ms
     FROM jsonb_array_elements(NULLIF(d.state->'Queue', 'null'::jsonb)) AS item
-    CROSS JOIN LATERAL (
-        SELECT (item->>'Received')::bigint AS received
-        UNION ALL
-        SELECT (part->>'Received')::bigint FROM jsonb_array_elements(item->'More') AS part
-    ) AS inputs
+    CROSS JOIN LATERAL jsonb_array_elements(item->'Messages') AS msg
 ) q
 WHERE d.source = sqlc.arg(source);
 

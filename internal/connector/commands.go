@@ -29,7 +29,7 @@ func (s *state) statusMessage() string {
 // A command receipt belongs to the requester, not to the user who started the run.
 func (x *change) command(m bitrix24.Input) error {
 	s, lang := &x.s, x.c.messages
-	part := db.EnqueuePartParams{Kind: "command", ReplyID: m.ID, CommandID: m.CommandID, Requester: m.Author}
+	part := db.EnqueuePartParams{DeliveryID: uuid.New(), Kind: "command", ReplyID: m.ID, CommandID: m.CommandID, Requester: m.Author}
 	var body string
 	switch m.Action {
 	case "id":
@@ -40,7 +40,7 @@ func (x *change) command(m bitrix24.Input) error {
 	case "status":
 		data := localize.Data{Status: lang.Text(s.statusMessage())}
 		if s.Session != uuid.Nil {
-			data.Profile = s.Profile
+			data.Profile = s.Choice.Profile
 			data.Tokens = s.Tokens
 			data.Limit = s.MaxTokens
 		}

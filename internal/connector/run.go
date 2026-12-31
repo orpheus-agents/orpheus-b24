@@ -8,64 +8,34 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/orpheus-agents/orpheus-b24/internal/bitrix24"
 	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
 )
 
-// Ownership outlives the pollers. Only the supervisor changes the set.
-type Ownership map[string]*pgxpool.Conn
-
-// Reserve keeps existing locks and rolls back only new acquisitions on error.
-func (locks Ownership) Reserve(ctx context.Context, bots []*Connector) error {
-	added := Ownership{}
-	defer added.Close()
-	for _, bot := range bots {
-		if lock := locks[bot.source]; lock != nil {
-			bot.ownership = lock
-			continue
-		}
-		if len(locks)+len(added)+1 >= int(bot.DB.Config().MaxConns) {
-			return errors.New("need one connection per current and added bot plus one for work")
-		}
-		lock, err := bot.DB.Acquire(ctx)
-		if err != nil {
-			return errors.New("cannot reserve bot connection")
-		}
-		added[bot.source] = lock
-		held, err := db.New(lock).TryLockBot(ctx, bot.source)
+// Lock holds one database session for the bot across workflow reloads.
+func (c *Connector) Lock(ctx context.Context) error {
+	lock, err := c.DB.Acquire(ctx)
+	if err != nil {
+		return errors.New("cannot reserve bot connection")
+	}
+	c.ownership = lock
+	held, err := db.New(lock).TryLockBot(ctx, c.source)
+	if err != nil || !held {
+		c.Unlock()
 		if err != nil {
 			return errors.New("cannot acquire bot lock")
 		}
-		if !held {
-			return errors.New("another process owns this bot")
-		}
-		bot.ownership = lock
-	}
-	for source, lock := range added {
-		locks[source] = lock
-		delete(added, source)
+		return errors.New("another process owns this bot")
 	}
 	return nil
 }
 
-// Release removed bots only after their workers have joined.
-func (locks Ownership) Retain(bots []*Connector) {
-	keep := make(map[string]bool, len(bots))
-	for _, bot := range bots {
-		keep[bot.source] = true
-	}
-	for source, lock := range locks {
-		if !keep[source] {
-			closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = lock.Hijack().Close(closeCtx)
-			cancel()
-			delete(locks, source)
-		}
-	}
+func (c *Connector) Unlock() {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = c.ownership.Hijack().Close(ctx)
+	c.ownership = nil
 }
-
-func (locks Ownership) Close() { locks.Retain(nil) }
 
 func (c *Connector) checkOwnership(ctx context.Context) error {
 	// Cancelling a ping in flight can close a retained connection.

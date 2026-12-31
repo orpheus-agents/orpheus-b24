@@ -173,17 +173,6 @@ func parse(b []byte) (*Workflow, error) {
 	return w, nil
 }
 
-func Load(dir string) (*Routes, error) {
-	groups, err := LoadAll(dir)
-	if err != nil {
-		return nil, err
-	}
-	if len(groups) != 1 {
-		return nil, errors.New("expected one bot")
-	}
-	return groups[0], nil
-}
-
 func LoadAll(dir string) ([]*Routes, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {

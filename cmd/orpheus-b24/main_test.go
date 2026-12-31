@@ -6,7 +6,36 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/orpheus-agents/orpheus-b24/internal/config"
+	"github.com/orpheus-agents/orpheus-b24/internal/connector"
 )
+
+func TestReloadKeepsBotConnections(t *testing.T) {
+	a := &config.Routes{Bot: config.Bot{ID: 1, Type: "bot", WebhookEnv: "PORTAL", TokenEnv: "A"}}
+	b := &config.Routes{Bot: config.Bot{ID: 2, Type: "bot", WebhookEnv: "PORTAL", TokenEnv: "B"}}
+	bots := []*connector.Connector{{Routes: a}, {Routes: b}}
+	updated := &config.Routes{Bot: a.Bot, ByID: map[string]*config.Workflow{"extra": {ID: "extra"}}}
+	next, err := matchRoutes(bots, []*config.Routes{b, updated})
+	if err != nil || len(next) != 2 || next[0] != updated || next[1] != b {
+		t.Fatal("workflow order changed the bot assignment", err)
+	}
+	for name, groups := range map[string][]*config.Routes{
+		"add":    {a, b, {Bot: config.Bot{ID: 3}}},
+		"remove": {a},
+		"swap":   {b, {Bot: config.Bot{ID: 3}}},
+		"token":  {a, {Bot: config.Bot{ID: 2, Type: "bot", WebhookEnv: "PORTAL", TokenEnv: "OTHER"}}},
+		"portal": {a, {Bot: config.Bot{ID: 2, Type: "bot", WebhookEnv: "OTHER", TokenEnv: "B"}}},
+		"type":   {a, {Bot: config.Bot{ID: 2, Type: "supervisor", WebhookEnv: "PORTAL", TokenEnv: "B"}}},
+	} {
+		if _, err := matchRoutes(bots, groups); err == nil {
+			t.Errorf("%s: accepted a different connection", name)
+		}
+	}
+	if bots[0].Routes != a || bots[1].Routes != b {
+		t.Fatal("preflight changed live routes")
+	}
+}
 
 func TestHealthcheckUsesConfiguredListener(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

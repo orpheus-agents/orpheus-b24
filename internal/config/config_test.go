@@ -1,11 +1,23 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func loadOne(dir string) (*Routes, error) {
+	groups, err := LoadAll(dir)
+	if err != nil {
+		return nil, err
+	}
+	if len(groups) != 1 {
+		return nil, errors.New("expected one bot")
+	}
+	return groups[0], nil
+}
 
 func TestRoutes(t *testing.T) {
 	b, e := os.ReadFile("../../workflows/assistant.md")
@@ -20,13 +32,13 @@ func TestRoutes(t *testing.T) {
 		}
 	}
 	write("a", string(b))
-	r, err := Load(dir)
+	r, err := loadOne(dir)
 	if err != nil || r.Resolve("3", 3) != nil {
 		t.Fatal("empty list must deny")
 	}
 	s := strings.NewReplacer("allowed_user_ids: []", "allowed_user_ids: [3]", "allowed_chat_ids: []", "allowed_chat_ids: [8]").Replace(string(b))
 	write("a", s)
-	r, err = Load(dir)
+	r, err = loadOne(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +46,7 @@ func TestRoutes(t *testing.T) {
 		t.Fatal("wrong routes")
 	}
 	write("b", strings.Replace(s, "id: assistant", "id: other", 1))
-	if _, e := Load(dir); e == nil {
+	if _, e := loadOne(dir); e == nil {
 		t.Fatal("overlap")
 	}
 	for _, invalid := range []string{"services: [demo, demo]", "typo: 5", "bitrix24: {}"} {
@@ -56,7 +68,7 @@ func TestExplicitGroupPermissions(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "test.md"), []byte(strings.Replace(text, "allowed_user_ids: []", users, 1)), 0600); err != nil {
 			t.Fatal(err)
 		}
-		return Load(dir)
+		return loadOne(dir)
 	}
 	for _, value := range []string{"", "allowed_user_ids:", "allowed_user_ids: [0]", "allowed_user_ids: [2.4]", "allowed_user_ids: [02]", "allowed_user_ids: [null]", "allowed_user_ids: [456]"} {
 		if _, err := load(value); err == nil {
@@ -124,7 +136,7 @@ func TestInvalidWorkflows(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "bad.md"), []byte(strings.Replace(string(raw), pair[0], pair[1], 1)), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := Load(dir); err == nil {
+			if _, err := loadOne(dir); err == nil {
 				t.Fatalf("accepted %q", pair[1])
 			}
 		})
@@ -174,11 +186,11 @@ func TestFileServiceIsPrivateAcrossWorkflows(t *testing.T) {
 		}
 		write(name, file)
 		write("b.md", strings.Replace(other, "services: []", "services: [portal]", 1))
-		if _, err := Load(dir); err == nil || !strings.Contains(err.Error(), "file service") {
+		if _, err := loadOne(dir); err == nil || !strings.Contains(err.Error(), "file service") {
 			t.Fatal("agent may receive hook credentials", err)
 		}
 		write("b.md", strings.Replace(other, "services: []", "services: [search]\nfiles:\n  service: portal", 1))
-		if _, err := Load(dir); err != nil {
+		if _, err := loadOne(dir); err != nil {
 			t.Fatal("sharing the preparation service must be allowed", err)
 		}
 	}

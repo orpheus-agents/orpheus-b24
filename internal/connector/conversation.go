@@ -243,53 +243,38 @@ func (s *state) filterBatch(r *request, remove func(bitrix24.Input) bool, prior 
 	return len(kept) > 0, prior
 }
 
-func (s *state) removeQueued(i int, remove func(bitrix24.Input) bool) {
-	keep, prior := s.filterBatch(&s.Queue[i], remove, nil)
-	if keep {
-		i++
-	} else {
-		s.Queue = slices.Delete(s.Queue, i, i+1)
+// Walk forward once, carrying discussion across removed requests and batches.
+func (s *state) filterQueue(start int, remove func(bitrix24.Input) bool, prior []record) {
+	kept := s.Queue[:start]
+	for _, r := range s.Queue[start:] {
+		var keep bool
+		keep, prior = s.filterBatch(&r, remove, prior)
+		if keep {
+			kept = append(kept, r)
+		}
 	}
-	s.carryDiscussion(i, prior)
+	s.Queue = kept
+	if len(prior) > 0 {
+		s.Discussion = fitContext(append(prior, s.Discussion...), s.budget)
+	}
 }
 
-func (s *state) carryDiscussion(i int, prior []record) {
-	if len(prior) == 0 {
-		return
-	}
-	next := &s.Discussion
-	if i < len(s.Queue) {
-		next = &s.Queue[i].Messages[0].Context
-	}
-	*next = fitContext(append(prior, (*next)...), s.budget)
-}
-
-func (s *state) recheckAccess(w *config.Workflow, revoked func(bitrix24.Input) bool, excluded func(record) bool) {
+func (s *state) recheckAccess(w *config.Workflow) {
+	revoked := func(m bitrix24.Input) bool { return !w.AllowsAuthor(s.Dialog, m.Author) }
 	filter := func(rows []record) []record {
-		return fitContext(slices.DeleteFunc(rows, excluded), w.ContextTokens)
+		return fitContext(slices.DeleteFunc(rows, func(h record) bool {
+			return h.Role == "discussion" && (!w.GroupContext || !w.AllowsAuthor(s.Dialog, h.Author))
+		}), w.ContextTokens)
 	}
-	s.Discussion = filter(s.Discussion)
 	s.History = filter(s.History)
+	s.Discussion = filter(s.Discussion)
 	filterDiscussion := func(r request) {
 		for i := range r.Messages {
 			item := &r.Messages[i]
 			item.Context = filter(item.Context)
 		}
 	}
-	if s.Pending != nil {
-		// The original request may retain discussion omitted from the POST.
-		filterDiscussion(s.Pending.Request)
-	}
-	for i := len(s.Queue) - 1; i >= 0; i-- {
-		r := &s.Queue[i]
-		filterDiscussion(*r)
-		if r.any(revoked) {
-			s.removeQueued(i, revoked)
-		}
-	}
-
-	// All authors in a clarification share one delivery receipt. Keep the
-	// original key and delivery status even when the first author loses access.
+	// Keep the original receipt for all remaining authors of a clarification.
 	kept := s.Follow[:0]
 	var prior []record
 	for _, f := range s.Follow {
@@ -305,11 +290,18 @@ func (s *state) recheckAccess(w *config.Workflow, revoked func(bitrix24.Input) b
 		kept = append(kept, f)
 	}
 	s.Follow = kept
-	if p := s.Pending; len(prior) > 0 && p != nil && p.Unsent {
-		s.prepend(p.Request)
-		s.Pending = nil
+	if p := s.Pending; p != nil {
+		if len(prior) > 0 && p.Unsent {
+			s.prepend(p.Request)
+			s.Pending = nil
+		} else {
+			filterDiscussion(p.Request)
+		}
 	}
-	s.carryDiscussion(0, prior)
+	for _, r := range s.Queue {
+		filterDiscussion(r)
+	}
+	s.filterQueue(0, revoked, prior)
 }
 
 func (s *state) rememberRequest(req request) {

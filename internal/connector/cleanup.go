@@ -9,7 +9,7 @@ import (
 
 const DefaultRetentionDays = 30
 
-// Keep unresolved deliveries and the predecessor of a pending part.
+// Keep every part of a delivery while it has pending work.
 // A v2 reply can still refer to any published ID in the current dialog.
 // Erase its text but keep the ID until the next reset.
 func (c *Connector) prune(ctx context.Context) error {

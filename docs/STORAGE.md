@@ -16,22 +16,13 @@ Compose maps host `127.0.0.1:8083` to container `:8080`. The standalone `LISTEN_
 
 ## Database migrations
 
-Use a dedicated PostgreSQL database. Compose runs `migrate up` before the
-connector starts. Goose serializes migrations with a PostgreSQL session lock
-and records each applied version in `goose_db_version`.
+Start 0.3 with an empty PostgreSQL database. Compose uses the dedicated
+`postgres-data` volume and runs `migrate up` before starting the connector.
+Goose creates the tables and indexes once. Compose leaves the old `data`
+volume untouched. It does not migrate the queue or history from 0.2.
+Keep `postgres-data` on subsequent starts to preserve the new state.
 
-The initial migration creates an empty schema. For unversioned v0.1.0
-installations, run the v0.2.0 migration first. Existing versioned databases
-skip the initial migration. From v0.2.0, `migrate up` adds the agent
-message ID and final answer order (migration 2), then the mention target's
-ID and name (migration 3). Migrations 4 and 5 build partial indexes
-concurrently to count occupied workflow slots and find progress messages
-by agent message ID. Migration 6 indexes the final delivery order per bot
-and per dialog. Migration 7 adds a count of explicit rejections. Existing
-attempts without a recorded outcome keep their delivery ID.
-
-**Running `migrate down` rolls back one version. Reverting the first
-migration drops all three connector tables and their data.**
+**Running `migrate down` removes the connector tables and all their data.**
 
 ## Polling recovery
 
@@ -69,30 +60,30 @@ so a longer outage can leave gaps even after polling resumes.
 | `Chat.Message.send` (including group commands) | The outbox stores one UUIDv4 per part. Bitrix24 returns the original message ID for the same `fields.templateId`. | Retry with the same UUID after checking the chat generation and access. |
 | `Command.answer` (private commands) | No documented duplicate protection. | Mark the outcome `unknown`. Check the chat before repeating the command. |
 
-Each part has at most three attempts, including retries after rate limits.
+The outbox groups parts of a single reply by `delivery_id`. A reused
+comment joins that reply and keeps its own Bitrix24 `templateId`. Each part
+has at most three attempts, including retries after rate limits.
 On HTTP 503, a valid `Retry-After` delays the next attempt. The queue keeps
-the delivery ID and retry time across restarts. Without a receipt, the last
+the per-part UUID and retry time across restarts. Without a receipt, the last
 attempt stays `unknown`. Private command answers cannot safely retry a 503
 unless the portal explicitly rejected the request due to a rate limit.
-An interrupted send without a stored UUID or with no attempts left stays
+An interrupted send without a stored `templateId` or with no attempts left stays
 `unknown`. Check the chat before resending. A failed or unconfirmed part
 blocks the rest of that answer, even across a previously published comment.
 
-For a personal mention, the sender checks membership and the exact saved
-name before reserving a send slot. A reset during lookup discards the answer. Waiting
-for the portal rate limit does not count as a send attempt.
+Waiting for the portal rate limit does not count as a send attempt.
 
 A slow database write retries the receipt without sending the message again.
 Each retry checks whether the comment has since become a final answer.
 When a progress update becomes a final answer with identical ID and text,
-the connector reuses confirmed deliveries and keeps the delivery ID,
+the connector reuses confirmed deliveries and keeps the per-part UUID,
 attempts and retry time for pending or uncertain sends.
 
 A rejection settles only that attempt. If an earlier attempt may have
 reached Bitrix24, retries keep the same `templateId` across restarts and
 promotion. After three attempts without confirmation the outcome stays
-`unknown`. A final answer gets a fresh ID only if Bitrix24 explicitly
-rejected every attempt to send the comment.
+`unknown`. A matching final answer gets a fresh `templateId` only if Bitrix24
+explicitly rejected every attempt to send the comment.
 
 History and retries follow the final answer order. The connector leaves
 published comments in place and never posts them twice, even on cancellation.
@@ -116,24 +107,19 @@ cancellation. If any requester still has access, the chat receives one warning
 without the original content.
 Check the result in Orpheus before trying again.
 
-If a workflow changes while a clarification is in flight, the connector
-checks delivery for senders who still have access, even after HTTP 202.
-If only access changes, the remaining authors keep their part of the batch.
-Earlier discussion from permitted participants stays with the next request.
-The connector can transfer it only after a confirmed rejection because
-the run ended before delivery. A revision change rules out transfer.
-Once the old run ends,
-it looks up any missing receipt using the original idempotency key and the
-standard 30-second client timeout. After a temporary failure, retries start
-after 2 seconds and the delay doubles up to 64 seconds.
-Only the lookup repeats. The connector never retries the original POST.
-Queued requests wait across restarts. After a successful lookup or permanent
-refusal, the replacement session includes only confirmed deliveries.
+### Clarifications
+
+- **Not sent yet.** If the run ends, the connector returns the batch to the queue. A stop or reset clears pending input.
+- **Submission uncertain.** For a temporary POST failure with an unchanged workflow and access, retry with the original body and key.
+- **Accepted.** HTTP 202 confirms acceptance. The connector checks the event stream or history for delivery to the agent. Only a confirmed `run_finished_before_delivery` rejection after normal completion allows one transfer, ahead of newer requests. A stop, failure or revision change prevents that transfer.
+- **Access changed.** Keep permitted authors and their discussion in order. A shared clarification keeps one receipt. If a dispatched clarification needs reconciliation after a change, look up the original key instead of resending the POST.
+- **Revision changed.** Once the old run ends, retry missing receipt lookups with a 30-second request timeout. After transient failures the delay doubles from 2 to 64 seconds. Include only confirmed clarifications in the new history.
+
+### Recovery cases
 
 - Restored requests and delivered clarifications keep the quoted text, original message ID and author ID. Quotes count toward the history limit. `/new` clears them with the rest of the conversation.
 - The connector combines answer messages in order. An update to the same message replaces that part. The final message appears only once.
 - Delivery receipts and usage can follow the completion event. After a disconnect, the connector reconnects once, then checks the event log. If both fail, it sends the completed answer and checks history for missing receipts. It accounts for late usage when the session resumes.
-- Under the same workflow revision, if Orpheus confirms a run finished before receiving a clarification, the connector queues it once, ahead of later requests. A cancelled or failed run never triggers this transfer.
 - If the session disappears during a clarification, the connector keeps the original request and idempotency key until Orpheus confirms or rejects it.
 - If a run finishes before `/stop` takes effect, the connector reads the remaining events and sends the assembled answer once. `/new` drops queued replies in that chat, including `/id` requests made before access was granted. Bitrix24 may still deliver a message already submitted.
 - `/stop` preserves confirmed clarifications. Each history lookup after a stop has a 2-second timeout. If history is unavailable, the connector retries once while idle. It never resubmits withdrawn input.
@@ -149,7 +135,7 @@ Progress updates and retries expire on `/stop`, when the run finishes or when co
 
 Protect the database and backups. They contain private messages. `B24_RETENTION_DAYS` defaults to 30. Set it to 0 to disable cleanup.
 
-Cleanup runs at startup and hourly. It keeps records needed by pending parts
-and progress receipts for unfinished runs. Other expired sent and discarded
-records are removed. Current reply IDs survive without text or mention targets.
+Cleanup runs at startup and hourly. It keeps all parts of a reply while any
+part is queued or sending, plus progress receipts for unfinished runs. Other expired sent and discarded
+records are removed. Current reply IDs survive without message text.
 Unresolved deliveries, chat history and Orpheus records remain.

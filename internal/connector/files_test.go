@@ -79,8 +79,9 @@ func TestQueuedFileAndRevokedAccess(t *testing.T) {
 	data, err := os.ReadFile("../../workflows/assistant.md")
 	must(t, err)
 	must(t, os.WriteFile(filepath.Join(dir, "empty.md"), []byte(strings.Replace(string(data), "bot_id: 456", "bot_id: 42", 1)), 0600))
-	c.Routes, err = config.Load(dir)
+	groups, err := config.LoadAll(dir)
 	must(t, err)
+	c.Routes = groups[0]
 	must(t, c.recover(ctx))
 	sent, err := c.dispatch(ctx)
 	must(t, err)

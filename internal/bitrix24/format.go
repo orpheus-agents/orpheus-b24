@@ -2,7 +2,6 @@ package bitrix24
 
 import (
 	"regexp"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -21,65 +20,12 @@ func neutralize(text string) string {
 	return activeTags.ReplaceAllStringFunc(text, func(tag string) string { return "［" + tag[1:] })
 }
 
-// Only an explicit opening tag in the original answer may request a mention.
-// Strip it from the queued text even when the recipient is unavailable.
-var address = regexp.MustCompile(`(?i)^\[user=([1-9][0-9]{0,18})\]([^\[\]［\r\n]{1,120})\[/user\]`)
-
-func StartsWithMention(raw string) bool {
-	return address.MatchString(raw)
-}
-
-// FormatAddressed preserves the exact display name and its separator.
-func FormatAddressed(raw string) (int64, string, string) {
-	m := address.FindStringSubmatch(raw)
-	if m == nil {
-		return 0, "", Format(raw)
-	}
-	id, err := strconv.ParseInt(m[1], 10, 64)
-	if err != nil {
-		return 0, "", Format(raw)
-	}
-	rest := raw[len(m[0]):]
-	body := strings.TrimLeft(rest, " \t\r\n")
-	separator := rest[:len(rest)-len(body)]
-	if utf8.RuneCountInString(raw) <= messageLimit {
-		rendered := separator + Format(body)
-		if utf8.RuneCountInString(m[0])+utf8.RuneCountInString(rendered) <= messageLimit {
-			return id, m[2], m[2] + rendered
-		}
-	}
-	return id, m[2], m[2] + neutralize(rest)
-}
-
-func userTag(id int64, name string) string {
-	return "[USER=" + strconv.FormatInt(id, 10) + "]" + name + "[/USER]"
-}
-
-// Build the only active tag permitted in a reply using the verified name.
-func Mention(body string, id int64, name string) string {
-	rest, ok := strings.CutPrefix(body, name)
-	if !ok || id <= 0 || name == "" || strings.ContainsAny(name, "[]\r\n\x00") {
-		return body
-	}
-	text := userTag(id, name) + rest
-	if utf8.RuneCountInString(text) > messageLimit {
-		return body
-	}
-	return text
-}
-
-// The plain text already includes the name. Reserve only the tag on part one.
-func Parts(text string, mentionID *int64) []string {
+func Parts(text string) []string {
 	text = neutralize(text)
 	runes := []rune(strings.ReplaceAll(text, "\x00", "�"))
-	limit := messageLimit
-	if mentionID != nil {
-		limit -= len(userTag(*mentionID, ""))
-	}
 	var parts []string
 	for len(runes) > 0 {
-		n := min(len(runes), limit)
-		limit = messageLimit
+		n := min(len(runes), messageLimit)
 		parts = append(parts, string(runes[:n]))
 		runes = runes[n:]
 	}

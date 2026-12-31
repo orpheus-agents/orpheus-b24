@@ -12,7 +12,7 @@ services:
       POSTGRES_USER: bitrix24
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
     volumes:
-      - data:/var/lib/postgresql/data
+      - postgres-data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "bitrix24", "-d", "bitrix24"]
       interval: 3s
@@ -52,4 +52,4 @@ services:
     restart: unless-stopped
 
 volumes:
-  data:
+  postgres-data:

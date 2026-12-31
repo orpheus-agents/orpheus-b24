@@ -136,7 +136,6 @@ type state struct {
 	LastRun           uuid.UUID
 	LastRunTokens     int64
 	MaxTokens         int64
-	Profile           string
 	LastProgress      uuid.UUID
 	Answers           []answerPart
 	Completion        *api.Run `json:",omitempty"`
@@ -175,7 +174,6 @@ func (s *state) dropSession() {
 	s.LastRun = uuid.Nil
 	s.LastRunTokens = 0
 	s.MaxTokens = 0
-	s.Profile = ""
 }
 
 func (s *state) remember(rec record) {
@@ -391,7 +389,6 @@ func (s *state) accept(p *submission, a api.Accepted) {
 	s.Status = api.RunStatusAccepted
 	s.Stopped = false
 	s.Version = p.Version
-	s.Profile = p.Target.Profile
 	s.Choice = p.Target
 	s.MaxTokens = p.MaxTokens
 	s.RunTokens = 0

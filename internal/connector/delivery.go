@@ -24,74 +24,13 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	workflow, dialog, _ := strings.Cut(p.Dialog, "/")
+	_, dialog, _ := strings.Cut(p.Dialog, "/")
 	msg := bitrix24.Outgoing{
 		DialogID: dialog, Text: p.Body, ReplyID: p.ReplyID,
 		CommandID: p.CommandID, TemplateID: p.TemplateID,
 	}
-	if p.Ready && p.Kind == "answer" && p.MentionUserID != nil && p.MentionName != nil && strings.HasPrefix(dialog, "chat") {
-		id := *p.MentionUserID
-		w := c.Routes.Resolve(dialog, id)
-		if w != nil && w.ID == workflow && c.Bot.MemberName(ctx, dialog, id) == *p.MentionName {
-			msg.Text = bitrix24.Mention(msg.Text, id, *p.MentionName)
-		} else {
-			// A throttled lookup must not trigger another lookup after the cooldown.
-			p.MentionUserID, p.MentionName = nil, nil
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	err = c.transaction(ctx, func(tx *dialogTx) error {
-		x, err := c.load(ctx, tx, p.Dialog)
-		if err != nil {
-			return err
-		}
-		// The dialog lock serializes promotion, claim and receipt commits.
-		current, err := tx.CurrentDelivery(ctx, p.Seq)
-		if errors.Is(err, pgx.ErrNoRows) {
-			p.Seq = 0
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if current.Status != "queued" || current.Kind != p.Kind {
-			p.Seq = 0
-			return nil
-		}
-		status := "sending"
-		w := c.Routes.Chat(x.s.Dialog)
-		if p.Kind == "command" {
-			w = c.Routes.Resolve(x.s.Dialog, p.Requester)
-		}
-		publicID := p.Kind == "id" && msg.CommandID > 0 && p.Requester > 0 && x.s.Workflow == ""
-		if !p.Ready || stale(p, &x.s) || !publicID && (w == nil || w.ID != x.s.Workflow) {
-			status = "discarded"
-		} else if next := c.Bot.ReserveSend(msg); !next.IsZero() {
-			// Leave the row queued and cancellable. A local delay is not an attempt.
-			err = tx.DeferDelivery(ctx, db.DeferDeliveryParams{
-				Seq: p.Seq, Due: next, MentionUserID: p.MentionUserID, MentionName: p.MentionName,
-			})
-			p.Seq = 0
-			return err
-		}
-		n, err := tx.ClaimDelivery(ctx, db.ClaimDeliveryParams{Seq: p.Seq, Status: status})
-		if err != nil {
-			return err
-		}
-		if status == "discarded" {
-			tx.discarded += n
-		}
-		if n == 0 || status != "sending" {
-			p.Seq = 0
-		}
-		return nil
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil || p.Seq == 0 {
+	claimed, err := c.claimDelivery(ctx, p, msg)
+	if err != nil || !claimed {
 		return false, err
 	}
 
@@ -100,88 +39,133 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 		c.metrics.retries.Inc()
 	}
 	mid, sendErr := c.Bot.SendReserved(ctx, msg)
-	sendStatus := "sent"
-	delay := time.Duration(0)
-	rejected := false
-	var apiErr *bitrix24.Error
+	result := db.FinishDeliveryParams{Seq: p.Seq, Status: "sent", MessageID: mid, ReplyID: msg.ReplyID, Due: time.Now()}
+	apiErr, _ := errors.AsType[*bitrix24.Error](sendErr)
 	if sendErr != nil {
 		c.metrics.failures.Inc()
-		sendStatus = "unknown"
-		canRetry := p.Attempts+1 < maxSendAttempts
-		if errors.As(sendErr, &apiErr) {
-			rejected = apiErr.Status < 500 && apiErr.Status != 408 || apiErr.RateLimited()
-			switch {
-			case apiErr.Retry > 0 && canRetry && (msg.TemplateID != "" || apiErr.RateLimited()):
-				delay = max(apiErr.Retry, time.Second<<p.Attempts)
-				sendStatus = "queued"
-			case apiErr.Code == "MESSAGE_NOT_FOUND" && apiErr.Status == 400 && msg.ReplyID > 0 && strings.HasPrefix(msg.DialogID, "chat") && canRetry:
-				// The portal rejected the quote. Retry the same part without it.
-				msg.ReplyID = 0
-				sendStatus = "queued"
-			case rejected && p.Attempts == p.RejectedAttempts:
-				// A rejection only settles this attempt. A missing earlier
-				// receipt still requires a retry with the same template ID.
-				sendStatus = "failed"
-			}
-		}
-		if sendStatus == "unknown" && msg.TemplateID != "" && canRetry {
-			delay = time.Second << p.Attempts
-			sendStatus = "queued"
-		}
-		slog.Warn("Bitrix24 publication", "seq", p.Seq, "status", sendStatus, "error", sendErr)
+		result = failedDelivery(p, msg, apiErr)
+		slog.Warn("Bitrix24 publication", "seq", p.Seq, "status", result.Status, "error", sendErr)
 	}
-	// Retry only the database receipt. A slow poll may hold this row for
-	// up to pageWriteTimeout. A retry must never send a second command.
-	for attempt := 0; ; attempt++ {
-		ack, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		err = c.update(ack, p.Dialog, func(x *change) error {
-			current, err := x.tx.CurrentDelivery(ack, p.Seq)
-			if err != nil {
-				return err
-			}
-			if current.Status != "sending" {
-				return nil
-			}
-			// A promotion can commit between a rollback and this retry.
-			if p.Kind == "progress" && current.Kind == "answer" && sendStatus == "failed" && p.Generation == x.s.Generation {
-				return x.tx.RequeueRejectedPromotion(ack, db.RequeueRejectedPromotionParams{Seq: p.Seq, TemplateID: new(uuid.New())})
-			}
-			status := sendStatus
-			claimed := p
-			claimed.Kind = current.Kind
-			if status == "queued" && stale(claimed, &x.s) {
-				status = "discarded"
-			}
-			n, err := x.tx.FinishDelivery(ack, db.FinishDeliveryParams{
-				Seq: p.Seq, Status: status, MessageID: mid, Due: time.Now().Add(delay), ReplyID: msg.ReplyID, Rejected: rejected,
-			})
-			if err != nil {
-				return err
-			}
-			if status == "discarded" {
-				x.tx.discarded += n
-			}
-			if current.Kind == "answer" && status == "sent" && x.s.Generation == p.Generation {
-				x.s.remember(record{Role: "previous_agent_answer", Text: msg.Text, ID: mid, Turn: p.TurnNo, AnswerOrder: current.Position})
-			}
-			return nil
-		})
-		cancel()
-		if err == nil {
-			break
-		}
-		if ctx.Err() != nil || attempt >= 6 {
-			return false, err
-		}
-		slog.Warn("retrying delivery receipt", "seq", p.Seq)
-		if !pause(ctx, time.Second) {
-			return false, ctx.Err()
-		}
+	if err := c.saveReceipt(ctx, p, result); err != nil {
+		return false, err
 	}
 	if apiErr != nil && apiErr.Fatal() {
 		return false, apiErr
 	}
 	return true, nil
+}
+
+// Recheck the queued part under the dialog lock before reserving a send.
+func (c *Connector) claimDelivery(ctx context.Context, p db.NextDeliveryRow, msg bitrix24.Outgoing) (bool, error) {
+	claimed := false
+	err := c.transaction(ctx, func(tx *dialogTx) error {
+		x, err := c.load(ctx, tx, p.Dialog)
+		if err != nil {
+			return err
+		}
+		current, err := tx.CurrentDelivery(ctx, p.Seq)
+		if err != nil {
+			return err
+		}
+		if current.Status != "queued" || current.Kind != p.Kind {
+			return nil
+		}
+
+		w := c.Routes.Chat(x.s.Dialog)
+		if p.Kind == "command" {
+			w = c.Routes.Resolve(x.s.Dialog, p.Requester)
+		}
+		publicID := p.Kind == "id" && msg.CommandID > 0 && p.Requester > 0 && x.s.Workflow == ""
+		if !p.Ready || stale(p, &x.s) || !publicID && (w == nil || w.ID != x.s.Workflow) {
+			n, err := tx.ClaimDelivery(ctx, db.ClaimDeliveryParams{Seq: p.Seq, Status: "discarded"})
+			tx.discarded += n
+			return err
+		}
+		if next := c.Bot.ReserveSend(msg); !next.IsZero() {
+			// A local delay leaves the part cancellable and costs no attempt.
+			return tx.DeferDelivery(ctx, db.DeferDeliveryParams{Seq: p.Seq, Due: next})
+		}
+		n, err := tx.ClaimDelivery(ctx, db.ClaimDeliveryParams{Seq: p.Seq, Status: "sending"})
+		claimed = n == 1
+		return err
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return claimed, err
+}
+
+func failedDelivery(p db.NextDeliveryRow, msg bitrix24.Outgoing, apiErr *bitrix24.Error) db.FinishDeliveryParams {
+	r := db.FinishDeliveryParams{Seq: p.Seq, Status: "unknown", ReplyID: msg.ReplyID, Due: time.Now()}
+	canRetry := p.Attempts+1 < maxSendAttempts
+	backoff := time.Second << p.Attempts
+	if apiErr != nil {
+		r.Rejected = apiErr.Status < 500 && apiErr.Status != 408 || apiErr.RateLimited()
+		switch {
+		case canRetry && apiErr.Retry > 0 && (msg.TemplateID != "" || apiErr.RateLimited()):
+			r.Status = "queued"
+			r.Due = r.Due.Add(max(apiErr.Retry, backoff))
+			return r
+		case canRetry && apiErr.Code == "MESSAGE_NOT_FOUND" && apiErr.Status == 400 && msg.ReplyID > 0 && strings.HasPrefix(msg.DialogID, "chat"):
+			r.Status, r.ReplyID = "queued", 0
+			return r
+		case r.Rejected && p.Attempts == p.RejectedAttempts:
+			// An earlier lost receipt still requires the same template ID.
+			r.Status = "failed"
+			return r
+		}
+	}
+	if canRetry && msg.TemplateID != "" {
+		r.Status = "queued"
+		r.Due = r.Due.Add(backoff)
+	}
+	return r
+}
+
+// Retry only the database receipt. A slow poll may hold the dialog lock
+// for up to pageWriteTimeout. Never repeat the network send here.
+func (c *Connector) saveReceipt(ctx context.Context, p db.NextDeliveryRow, result db.FinishDeliveryParams) error {
+	for attempt := 0; ; attempt++ {
+		ack, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		err := c.update(ack, p.Dialog, func(x *change) error {
+			return x.recordDelivery(p, result)
+		})
+		cancel()
+		if err == nil || ctx.Err() != nil || attempt >= 6 {
+			return err
+		}
+		slog.Warn("retrying delivery receipt", "seq", p.Seq)
+		if !pause(ctx, time.Second) {
+			return ctx.Err()
+		}
+	}
+}
+
+func (x *change) recordDelivery(p db.NextDeliveryRow, result db.FinishDeliveryParams) error {
+	current, err := x.tx.CurrentDelivery(x.ctx, p.Seq)
+	if err != nil || current.Status != "sending" {
+		return err
+	}
+	// Recheck promotion after every rollback. Only a conclusively rejected
+	// comment can become a fresh delivery of the final answer.
+	if p.Kind == "progress" && current.Kind == "answer" && result.Status == "failed" && p.Generation == x.s.Generation {
+		return x.tx.RequeueRejectedPromotion(x.ctx, db.RequeueRejectedPromotionParams{Seq: p.Seq, TemplateID: new(uuid.New())})
+	}
+	p.Kind = current.Kind
+	if result.Status == "queued" && stale(p, &x.s) {
+		result.Status = "discarded"
+	}
+	n, err := x.tx.FinishDelivery(x.ctx, result)
+	if err != nil {
+		return err
+	}
+	if result.Status == "discarded" {
+		x.tx.discarded += n
+	}
+	if p.Kind == "answer" && result.Status == "sent" && x.s.Generation == p.Generation {
+		x.s.remember(record{Role: "previous_agent_answer", Text: p.Body, ID: result.MessageID, Turn: p.TurnNo, AnswerOrder: current.Position})
+	}
+	return nil
 }
 
 func stale(p db.NextDeliveryRow, s *state) bool {
@@ -193,7 +177,7 @@ func stale(p db.NextDeliveryRow, s *state) bool {
 
 // Flush new text before each reused receipt, in the order chosen by
 // Orpheus. A retry keeps its template ID, attempts and deadline.
-func (x *change) promote(part *db.EnqueuePartParams, flush func(string) error) error {
+func (x *change) promote(part *db.EnqueuePartParams) error {
 	s := &x.s
 	ids := make([]uuid.UUID, len(s.Answers))
 	for i, answer := range s.Answers {
@@ -210,6 +194,14 @@ func (x *change) promote(part *db.EnqueuePartParams, flush func(string) error) e
 		byMessage[*row.AgentMessageID] = append(byMessage[*row.AgentMessageID], row)
 	}
 	var remaining []string
+	flush := func() error {
+		if len(remaining) == 0 {
+			return nil
+		}
+		text := bitrix24.Format(strings.Join(remaining, "\n\n"))
+		remaining = nil
+		return x.enqueue(text, part)
+	}
 	for _, answer := range s.Answers {
 		// Compare against the original progress chunks. Keep unpublished
 		// messages as Markdown until we know the complete text to send.
@@ -218,26 +210,25 @@ func (x *change) promote(part *db.EnqueuePartParams, flush func(string) error) e
 			remaining = append(remaining, answer.Text)
 			continue
 		}
-		parts := bitrix24.Parts(bitrix24.Format(answer.Text), nil)
+		parts := bitrix24.Parts(bitrix24.Format(answer.Text))
 		used := 0
 		for _, row := range prior {
 			if used == len(parts) || row.Body != parts[used] || row.Attempts == 0 {
 				break
 			}
-			if len(remaining) > 0 {
-				if err := flush(strings.Join(remaining, "\n\n")); err != nil {
-					return err
-				}
-				remaining = nil
+			if part.DeliveryID == uuid.Nil {
+				part.DeliveryID = uuid.New()
 			}
-			order, err := x.tx.PromotePart(x.ctx, db.PromotePartParams{Seq: row.Seq, PreviousSeq: part.PreviousSeq})
+			if err := flush(); err != nil {
+				return err
+			}
+			order, err := x.tx.PromotePart(x.ctx, db.PromotePartParams{Seq: row.Seq, DeliveryID: part.DeliveryID})
 			if err != nil {
 				return err
 			}
 			if row.PublishedID != nil {
 				s.remember(record{Role: "previous_agent_answer", Text: row.Body, ID: *row.PublishedID, Turn: s.Turn, AnswerOrder: order})
 			}
-			part.PreviousSeq = &row.Seq
 			part.ReplyID = 0
 			used++
 		}
@@ -250,9 +241,9 @@ func (x *change) promote(part *db.EnqueuePartParams, flush func(string) error) e
 			}
 		}
 	}
-	if part.PreviousSeq == nil {
+	if part.DeliveryID == uuid.Nil {
 		// No matching receipt. The caller can send the original reply intact.
 		return nil
 	}
-	return flush(strings.Join(remaining, "\n\n"))
+	return flush()
 }
