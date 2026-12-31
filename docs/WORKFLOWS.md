@@ -206,8 +206,9 @@ the clarification. During long writes it rechecks the task between chunks
 at one-second intervals and again before publishing the manifest.
 Once PostgreSQL commits `/stop` or `/new`, the connector interrupts any
 ongoing import for that request. If the run finishes or the session is lost
-during import, the connector stops the transfer and requeues the unsent
-batch once.
+before the clarification POST, the connector stops any ongoing transfer
+and requeues the unsent batch once. The file and caption stay together
+even if the import finished and a reload changed the batch window.
 Set `AGENTBOX_API_URL` for a custom endpoint.
 Connecting may extend the sandbox lifetime. Without the key or if the import
 fails, the entire batch waits for the next run. Edits keep the file and

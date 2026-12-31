@@ -351,6 +351,89 @@ func TestRejectedProgressBecomesAnswer(t *testing.T) {
 	}
 }
 
+func TestRejectedProgressRetryKeepsUnconfirmedID(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		first  error
+		reuse  bool
+		during bool
+	}{
+		{"lost-before", bitrix24.ErrUnconfirmed, true, false},
+		{"lost-during", bitrix24.ErrUnconfirmed, true, true},
+		{"exhausted", bitrix24.ErrUnconfirmed, true, false},
+		{"interrupted", nil, true, false},
+		{"unavailable", &bitrix24.Error{Status: 503, Retry: time.Second}, true, true},
+		{"all-rejected", &bitrix24.Error{Status: 429, Retry: time.Second}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			c, b := fixture(t, nil)
+			c.Routes.ByID["support"].Commentary = true
+			sid, rid := uuid.New(), uuid.New()
+			runningTask(t, c, sid, rid)
+			m := api.Message{ID: uuid.New(), SessionID: sid, RunID: rid, Role: api.Assistant, Kind: new(api.Progress), Text: "result"}
+			must(t, c.update(ctx, first, func(x *change) error { return x.messageUpdate(m) }))
+			var original string
+			must(t, c.DB.QueryRow(ctx, "SELECT template_id::text FROM b24_outbox").Scan(&original))
+			send := func() bitrix24.Outgoing {
+				t.Helper()
+				_, err := c.DB.Exec(ctx, "UPDATE b24_outbox SET due=now()")
+				must(t, err)
+				sent, err := c.dispatch(ctx)
+				must(t, err)
+				if !sent {
+					t.Fatal("missing delivery")
+				}
+				return <-b.sent
+			}
+			if tc.first == nil {
+				_, err := c.DB.Exec(ctx, "UPDATE b24_outbox SET status='sending', attempts=1")
+				must(t, err)
+			} else {
+				b.sendErr = tc.first
+				send()
+			}
+			must(t, c.recover(ctx))
+			complete := func() error {
+				m.Kind = new(api.Answer)
+				return c.update(ctx, first, func(x *change) error {
+					return x.complete(api.Run{ID: rid, SessionID: sid, Status: api.RunStatusCompleted, FinalMessage: &m})
+				})
+			}
+			if tc.name == "exhausted" {
+				b.sendErr = &bitrix24.Error{Status: 429, Retry: time.Second}
+				send()
+			}
+			if tc.during {
+				c.Bot = &progressBot{b, complete}
+			}
+			b.sendErr = &bitrix24.Error{Status: 400}
+			if send().TemplateID != original {
+				t.Fatal("changed delivery ID before rejection")
+			}
+			c.Bot, b.sendErr = b, nil
+			if !tc.during {
+				must(t, complete())
+			}
+			must(t, c.recover(ctx))
+			if tc.name == "exhausted" {
+				var status string
+				must(t, c.DB.QueryRow(ctx, "SELECT status FROM b24_outbox WHERE template_id=$1 AND kind='answer'", original).Scan(&status))
+				if status != "unknown" {
+					t.Fatal("lost an unconfirmed outcome", status)
+				}
+				return
+			}
+			if got := send(); got.TemplateID == "" || (got.TemplateID == original) != tc.reuse || got.Text != m.Text {
+				t.Fatal("wrong final delivery identity", got)
+			}
+			if sent, err := c.dispatch(ctx); sent || err != nil {
+				t.Fatal("duplicate final answer", err)
+			}
+		})
+	}
+}
+
 func TestProgressBecomesSecondAnswer(t *testing.T) {
 	for _, stage := range []string{"sent", "failed", "retry", "sending"} {
 		t.Run(stage, func(t *testing.T) {

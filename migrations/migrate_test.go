@@ -48,7 +48,7 @@ func TestMigrationRoundTrip(t *testing.T) {
 		direction string
 		version   int
 	}{
-		{"up", 6}, {"up", 6}, {"down", 5}, {"down", 4}, {"down", 3}, {"down", 2}, {"down", 1}, {"down", 0}, {"up", 6},
+		{"up", 7}, {"up", 7}, {"down", 6}, {"down", 5}, {"down", 4}, {"down", 3}, {"down", 2}, {"down", 1}, {"down", 0}, {"up", 7},
 	} {
 		if err := Run(ctx, db, step.direction); err != nil {
 			t.Fatal(step.direction, err)
@@ -74,9 +74,12 @@ func TestMigrationRoundTrip(t *testing.T) {
 		if step.version >= 3 {
 			want += 2
 		}
+		if step.version >= 7 {
+			want++
+		}
 		if err := db.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns
  WHERE table_schema=current_schema() AND table_name='b24_outbox'
- AND column_name IN ('agent_message_id','answer_order','mention_user_id','mention_name')`).Scan(&columns); err != nil || columns != want {
+ AND column_name IN ('agent_message_id','answer_order','mention_user_id','mention_name','rejected_attempts')`).Scan(&columns); err != nil || columns != want {
 			t.Fatalf("delivery columns at version %d: %d, %v", step.version, columns, err)
 		}
 		for _, name := range []string{
@@ -97,7 +100,7 @@ func TestUpPreservesVersionedQueue(t *testing.T) {
 	if err := Run(ctx, db, "up"); err != nil {
 		t.Fatal(err)
 	}
-	for range 5 {
+	for range 6 {
 		if err := Run(ctx, db, "down"); err != nil {
 			t.Fatal(err)
 		}
@@ -116,7 +119,7 @@ func TestUpPreservesVersionedQueue(t *testing.T) {
  JOIN b24_dialogs d ON (d.source,d.id)=(o.source,o.dialog)
  JOIN b24_sources s ON s.source=d.source
  WHERE next_offset=19 AND state->>'Turn'='2' AND status='queued' AND answer_order IS NULL
- AND mention_user_id IS NULL AND mention_name IS NULL`).Scan(&result); err != nil || result != "1one,2two" {
+ AND mention_user_id IS NULL AND mention_name IS NULL AND rejected_attempts=0`).Scan(&result); err != nil || result != "1one,2two" {
 		t.Fatal(result, err)
 	}
 }

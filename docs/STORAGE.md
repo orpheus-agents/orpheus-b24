@@ -27,8 +27,8 @@ message ID and final answer order (migration 2), then the mention target's
 ID and name (migration 3). Migrations 4 and 5 build partial indexes
 concurrently to count occupied workflow slots and find progress messages
 by agent message ID. Migration 6 indexes the final delivery order per bot
-and per dialog. Existing queued messages keep their delivery IDs and have
-no mention target.
+and per dialog. Migration 7 adds a count of explicit rejections. Existing
+attempts without a recorded outcome keep their delivery ID.
 
 **Running `migrate down` rolls back one version. Reverting the first
 migration drops all three connector tables and their data.**
@@ -86,8 +86,14 @@ A slow database write retries the receipt without sending the message again.
 Each retry checks whether the comment has since become a final answer.
 When a progress update becomes a final answer with identical ID and text,
 the connector reuses confirmed deliveries and keeps the delivery ID,
-attempts and retry time for pending or uncertain sends. If Bitrix24
-explicitly rejected the comment, the final answer gets a fresh delivery.
+attempts and retry time for pending or uncertain sends.
+
+A rejection settles only that attempt. If an earlier attempt may have
+reached Bitrix24, retries keep the same `templateId` across restarts and
+promotion. After three attempts without confirmation the outcome stays
+`unknown`. A final answer gets a fresh ID only if Bitrix24 explicitly
+rejected every attempt to send the comment.
+
 History and retries follow the final answer order. The connector leaves
 published comments in place and never posts them twice, even on cancellation.
 When a partial answer reuses a comment, the connector sends the timeout

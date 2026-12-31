@@ -46,6 +46,46 @@ func TestImportPendingTracksReset(t *testing.T) {
 	}
 }
 
+func TestRunEndsAfterImportBeforePost(t *testing.T) {
+	ctx := t.Context()
+	c, _ := fixture(t, nil)
+	sid, rid := uuid.New(), uuid.New()
+	file := groupPost(2, 1, "A", "[USER=42]Bot[/USER] file")
+	file.Data = []byte(strings.Replace(string(file.Data), `"params":[]`, `"params":{"FILE_ID":[19]}`, 1))
+	runningTask(t, c, sid, rid, file, groupPost(3, 1, "A", "[USER=42]Bot[/USER] caption"))
+	c.Box = &sandbox.Access{}
+	w := c.Routes.Chat("chat7")
+	w.BatchWindow = time.Second
+	must(t, c.step(ctx, first))
+	// Persist the manifest receipt before the worker reserves the POST.
+	must(t, c.update(ctx, first, func(x *change) error {
+		p := x.s.Pending
+		if p == nil || !p.Unsent || p.Import == nil || len(p.Request.Messages) != 2 {
+			t.Fatal("missing live file batch")
+		}
+		p.Import = nil
+		return nil
+	}))
+	w.BatchWindow = 0
+	must(t, c.recover(ctx))
+	must(t, c.update(ctx, first, func(x *change) error {
+		return x.runUpdate(api.Run{ID: rid, SessionID: sid, Status: api.RunStatusCompleted})
+	}))
+	must(t, c.step(ctx, first))
+	must(t, c.update(ctx, first, func(x *change) error {
+		p := x.s.Pending
+		if p == nil || p.Op.RunID != uuid.Nil || len(x.s.Queue) != 0 {
+			t.Fatal("split imported batch after reload")
+		}
+		var run api.CreateRun
+		must(t, json.Unmarshal(p.Op.Body, &run))
+		if len(run.Messages) != 2 || !strings.Contains(run.Messages[0].Text, "file_manifest:") || !strings.HasSuffix(run.Messages[1].Text, "caption") {
+			t.Fatal("lost file or caption")
+		}
+		return nil
+	}))
+}
+
 func TestInterruptBlockedImport(t *testing.T) {
 	for _, cmd := range []string{"stop", "new", "lost", "completed"} {
 		t.Run(cmd, func(t *testing.T) {

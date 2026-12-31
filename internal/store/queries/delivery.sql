@@ -51,7 +51,7 @@ WITH RECURSIVE candidate AS (
     WHERE c.answer_order IS NOT NULL AND p.status = 'sent'
 )
 SELECT o.seq, o.dialog, o.generation, o.kind, o.body, o.reply_id, o.command_id,
-       o.attempts, o.requester, o.mention_user_id, o.mention_name, o.turn_no, COALESCE(o.template_id::text, '')::text AS template_id,
+       o.attempts, o.rejected_attempts, o.requester, o.mention_user_id, o.mention_name, o.turn_no, COALESCE(o.template_id::text, '')::text AS template_id,
        (o.previous_seq IS NULL OR EXISTS (
            SELECT 1 FROM confirmed WHERE previous_seq IS NULL OR answer_order IS NULL
        ))::boolean AS ready
@@ -67,13 +67,13 @@ WHERE seq = $1 AND status = 'queued';
 
 -- name: FinishDelivery :execrows
 UPDATE b24_outbox SET status = $2, published_id = NULLIF(sqlc.arg(message_id)::bigint, 0),
-    due = $3, reply_id = $4
+    due = $3, reply_id = $4, rejected_attempts = rejected_attempts + sqlc.arg(rejected)::boolean::int
 WHERE seq = $1 AND status = 'sending';
 
 -- name: RequeueRejectedPromotion :exec
 -- The progress attempt was rejected after promotion. Keep the final
 -- answer's position and dependencies but give it a fresh delivery.
-UPDATE b24_outbox SET status='queued', attempts=0, template_id=$2, due=now()
+UPDATE b24_outbox SET status='queued', attempts=0, rejected_attempts=0, template_id=$2, due=now()
 WHERE seq=$1 AND status='sending' AND kind='answer';
 
 -- name: ProgressParts :many

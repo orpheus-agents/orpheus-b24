@@ -151,7 +151,7 @@ func (q *Queries) EnqueuePart(ctx context.Context, arg EnqueuePartParams) (int64
 
 const finishDelivery = `-- name: FinishDelivery :execrows
 UPDATE b24_outbox SET status = $2, published_id = NULLIF($5::bigint, 0),
-    due = $3, reply_id = $4
+    due = $3, reply_id = $4, rejected_attempts = rejected_attempts + $6::boolean::int
 WHERE seq = $1 AND status = 'sending'
 `
 
@@ -161,6 +161,7 @@ type FinishDeliveryParams struct {
 	Due       time.Time
 	ReplyID   int64
 	MessageID int64
+	Rejected  bool
 }
 
 func (q *Queries) FinishDelivery(ctx context.Context, arg FinishDeliveryParams) (int64, error) {
@@ -170,6 +171,7 @@ func (q *Queries) FinishDelivery(ctx context.Context, arg FinishDeliveryParams) 
 		arg.Due,
 		arg.ReplyID,
 		arg.MessageID,
+		arg.Rejected,
 	)
 	if err != nil {
 		return 0, err
@@ -179,7 +181,7 @@ func (q *Queries) FinishDelivery(ctx context.Context, arg FinishDeliveryParams) 
 
 const nextDelivery = `-- name: NextDelivery :one
 WITH RECURSIVE candidate AS (
-    SELECT o.seq, o.source, o.dialog, o.generation, o.kind, o.body, o.reply_id, o.command_id, o.requester, o.previous_seq, o.status, o.attempts, o.due, o.published_id, o.created_at, o.turn_no, o.template_id, o.agent_message_id, o.answer_order, o.mention_user_id, o.mention_name
+    SELECT o.seq, o.source, o.dialog, o.generation, o.kind, o.body, o.reply_id, o.command_id, o.requester, o.previous_seq, o.status, o.attempts, o.due, o.published_id, o.created_at, o.turn_no, o.template_id, o.agent_message_id, o.answer_order, o.mention_user_id, o.mention_name, o.rejected_attempts
     FROM b24_outbox o
     WHERE o.source = $1 AND o.status = 'queued' AND o.due <= now()
       AND NOT EXISTS (
@@ -198,7 +200,7 @@ WITH RECURSIVE candidate AS (
     WHERE c.answer_order IS NOT NULL AND p.status = 'sent'
 )
 SELECT o.seq, o.dialog, o.generation, o.kind, o.body, o.reply_id, o.command_id,
-       o.attempts, o.requester, o.mention_user_id, o.mention_name, o.turn_no, COALESCE(o.template_id::text, '')::text AS template_id,
+       o.attempts, o.rejected_attempts, o.requester, o.mention_user_id, o.mention_name, o.turn_no, COALESCE(o.template_id::text, '')::text AS template_id,
        (o.previous_seq IS NULL OR EXISTS (
            SELECT 1 FROM confirmed WHERE previous_seq IS NULL OR answer_order IS NULL
        ))::boolean AS ready
@@ -206,20 +208,21 @@ FROM candidate o
 `
 
 type NextDeliveryRow struct {
-	Seq           int64
-	Dialog        string
-	Generation    int64
-	Kind          string
-	Body          string
-	ReplyID       int64
-	CommandID     int64
-	Attempts      int
-	Requester     int64
-	MentionUserID *int64
-	MentionName   *string
-	TurnNo        int64
-	TemplateID    string
-	Ready         bool
+	Seq              int64
+	Dialog           string
+	Generation       int64
+	Kind             string
+	Body             string
+	ReplyID          int64
+	CommandID        int64
+	Attempts         int
+	RejectedAttempts int
+	Requester        int64
+	MentionUserID    *int64
+	MentionName      *string
+	TurnNo           int64
+	TemplateID       string
+	Ready            bool
 }
 
 // A promoted comment can already be visible before the beginning of
@@ -236,6 +239,7 @@ func (q *Queries) NextDelivery(ctx context.Context, source string) (NextDelivery
 		&i.ReplyID,
 		&i.CommandID,
 		&i.Attempts,
+		&i.RejectedAttempts,
 		&i.Requester,
 		&i.MentionUserID,
 		&i.MentionName,
@@ -364,7 +368,7 @@ func (q *Queries) RecoverInterrupted(ctx context.Context, arg RecoverInterrupted
 }
 
 const requeueRejectedPromotion = `-- name: RequeueRejectedPromotion :exec
-UPDATE b24_outbox SET status='queued', attempts=0, template_id=$2, due=now()
+UPDATE b24_outbox SET status='queued', attempts=0, rejected_attempts=0, template_id=$2, due=now()
 WHERE seq=$1 AND status='sending' AND kind='answer'
 `
 

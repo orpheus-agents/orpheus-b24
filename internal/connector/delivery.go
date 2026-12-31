@@ -102,12 +102,14 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 	mid, sendErr := c.Bot.SendReserved(ctx, msg)
 	sendStatus := "sent"
 	delay := time.Duration(0)
+	rejected := false
 	var apiErr *bitrix24.Error
 	if sendErr != nil {
 		c.metrics.failures.Inc()
 		sendStatus = "unknown"
 		canRetry := p.Attempts+1 < maxSendAttempts
 		if errors.As(sendErr, &apiErr) {
+			rejected = apiErr.Status < 500 && apiErr.Status != 408 || apiErr.RateLimited()
 			switch {
 			case apiErr.Retry > 0 && canRetry && (msg.TemplateID != "" || apiErr.RateLimited()):
 				delay = max(apiErr.Retry, time.Second<<p.Attempts)
@@ -116,7 +118,9 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 				// The portal rejected the quote. Retry the same part without it.
 				msg.ReplyID = 0
 				sendStatus = "queued"
-			case apiErr.Status < 500 && apiErr.Status != 408 || apiErr.RateLimited():
+			case rejected && p.Attempts == p.RejectedAttempts:
+				// A rejection only settles this attempt. A missing earlier
+				// receipt still requires a retry with the same template ID.
 				sendStatus = "failed"
 			}
 		}
@@ -149,7 +153,7 @@ func (c *Connector) dispatch(ctx context.Context) (bool, error) {
 				status = "discarded"
 			}
 			n, err := x.tx.FinishDelivery(ack, db.FinishDeliveryParams{
-				Seq: p.Seq, Status: status, MessageID: mid, Due: time.Now().Add(delay), ReplyID: msg.ReplyID,
+				Seq: p.Seq, Status: status, MessageID: mid, Due: time.Now().Add(delay), ReplyID: msg.ReplyID, Rejected: rejected,
 			})
 			if err != nil {
 				return err

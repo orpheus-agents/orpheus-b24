@@ -23,9 +23,10 @@ func single(m queuedMessage) request {
 	return request{Messages: []queuedMessage{m}}
 }
 
-// Split unsubmitted messages so edits or changed settings can regroup them.
+// Regroup unsent text on edits or reload. Keep attachments and their
+// captions together even after the sandbox confirms the import.
 func (s *state) prepend(r request) {
-	if r.WaitForEnd || r.Transferred || len(r.Messages) == 1 {
+	if r.WaitForEnd || r.Transferred || len(r.Messages) == 1 || r.fileCount() > 0 {
 		s.Queue = slices.Insert(s.Queue, 0, r)
 		return
 	}
