@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -27,12 +28,14 @@ func knownCommand(name string) bool {
 type Event struct {
 	EventID int64
 	Type    string
+	Date    string
 	Data    json.RawMessage
 }
 
 type message struct {
 	ID, ChatID, AuthorID int64
 	Text                 string
+	Date                 string
 	IsSystem             bool
 	Params               json.RawMessage
 	Forward              *struct{}
@@ -43,6 +46,8 @@ type Input struct {
 	Change                       string `json:"-"`
 	ID, Author, Reply, CommandID int64
 	Dialog, Text, Action         string
+	Name                         string `json:",omitempty"`
+	Sent                         int64  `json:",omitempty"`
 	Files                        []int64
 	Mention                      bool
 	ReplyAuthor                  int64
@@ -61,24 +66,9 @@ func number(raw json.RawMessage) int64 {
 var blocks = regexp.MustCompile(`(?ims)\[code\].*?(?:\[/code\]|\z)|^-{54}\r?$.*?^-{54}\r?$|^[ \t]*>>[^\n]*`)
 var quoteOrMention = regexp.MustCompile(`(?i)\[quote(?:=[^]]*)?\]|\[/quote\]|\[user=([0-9]+)\].*?\[/user\]`)
 
-func addressed(text string, id int64) bool {
-	// Ignore markup in code and line quotes before counting nested quotes.
-	plain := blocks.ReplaceAllString(text, " ")
-	bot := strconv.FormatInt(id, 10)
-	depth := 0
-	for _, m := range quoteOrMention.FindAllStringSubmatch(plain, -1) {
-		switch {
-		case m[1] != "":
-			if depth == 0 && m[1] == bot {
-				return true
-			}
-		case strings.EqualFold(m[0], "[/quote]"):
-			depth = max(0, depth-1)
-		default:
-			depth++
-		}
-	}
-	return false
+func addressed(body string, id int64) bool {
+	_, ok := cues(body, id)
+	return ok
 }
 
 // Decode uses only the top-level chat and sender. Quoted and forwarded
@@ -91,10 +81,11 @@ func (e Event) Decode(bot int64) (Input, bool) {
 			DialogID, Type string
 		}
 		User struct {
-			ID             int64
-			Bot, Connector bool
-			Type           string
-			Active         *bool
+			Name, FirstName, LastName string
+			ID                        int64
+			Bot, Connector            bool
+			Type                      string
+			Active                    *bool
 		}
 		Command struct {
 			ID      int64
@@ -115,6 +106,14 @@ func (e Event) Decode(bot int64) (Input, bool) {
 	}
 	m := d.Message
 	in := Input{Author: d.User.ID, ID: m.ID, Dialog: d.Chat.DialogID, Text: strings.ReplaceAll(m.Text, "\x00", "�")}
+	name := strings.TrimSpace(d.User.Name)
+	if name == "" {
+		name = strings.TrimSpace(d.User.FirstName + " " + d.User.LastName)
+	}
+	in.Name = strings.ReplaceAll(name, "\x00", "�")
+	if at, err := time.Parse(time.RFC3339, m.Date); err == nil {
+		in.Sent = at.UnixMilli()
+	}
 	switch d.Chat.Type {
 	case "private":
 		if d.Chat.ID <= 0 || in.Dialog != strconv.FormatInt(in.Author, 10) {
@@ -170,19 +169,4 @@ func (e Event) Decode(bot int64) (Input, bool) {
 		}
 	}
 	return in, strings.TrimSpace(in.Text) != "" || len(in.Files) > 0 || e.Type == Edit
-}
-
-// Treat agent output as text. Neutralize executable Bitrix BB codes.
-var activeTags = regexp.MustCompile(`(?i)\[/?(?:user|chat|send|put|call|icon|img|url|context|disk|file|attach|command)(?:[= \]]|$)`)
-
-func Parts(text string) []string {
-	text = activeTags.ReplaceAllStringFunc(text, func(tag string) string { return "［" + tag[1:] })
-	runes := []rune(strings.ReplaceAll(text, "\x00", "�"))
-	var parts []string
-	for len(runes) > 0 {
-		n := min(len(runes), 20000)
-		parts = append(parts, string(runes[:n]))
-		runes = runes[n:]
-	}
-	return parts
 }

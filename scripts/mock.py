@@ -12,6 +12,7 @@ message = str(uuid.uuid4())
 state = {"posts": 0, "answers": 0, "committed": False, "replays": 0}
 published = {}
 bot_checks = 0
+second_checks = 0
 
 
 class Mock(BaseHTTPRequestHandler):
@@ -55,7 +56,7 @@ class Mock(BaseHTTPRequestHandler):
         return self.send({}, 404)
 
     def do_POST(self):
-        global bot_checks
+        global bot_checks, second_checks
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/api/v1/sessions":
             assert self.headers["Authorization"] == "Bearer mock-core"
@@ -68,6 +69,16 @@ class Mock(BaseHTTPRequestHandler):
             return self.send({"session_id": session, "run_id": run, "message_id": message}, 202)
 
         assert self.path.startswith("/rest/1/test/imbot.v2.")
+        if data["botId"] == 457:
+            assert data["botToken"] == "second"
+            if self.path.endswith("Bot.get"):
+                # One startup check and one preflight for the valid reload.
+                second_checks += 1
+                if second_checks > 2:
+                    return self.send({"error": "BOT_NOT_FOUND"}, 400)
+                return self.send({"result": {"bot": {"id": 457, "type": "bot", "eventMode": "fetch"}}})
+            assert self.path.endswith("Event.get") and data["offset"] == 0
+            return self.send({"result": {"events": [], "hasMore": False, "nextOffset": 0}})
         assert data["botId"] == 456
         if self.path.endswith("Bot.get"):
             if data.get("botToken") != "mock-bot":
@@ -90,6 +101,9 @@ class Mock(BaseHTTPRequestHandler):
             state["committed"] = data["offset"] == 16
             result = {"events": [] if state["committed"] else [event],
                       "hasMore": False, "nextOffset": 16}
+        elif self.path.endswith("Chat.InputAction.notify"):
+            assert data["dialogId"] == "12"
+            result = {"result": True}
         elif self.path.endswith("Chat.Message.send"):
             assert data["botToken"] == "mock-bot"
             assert data["dialogId"] == "12" and data["fields"]["message"] == "B24_OK"

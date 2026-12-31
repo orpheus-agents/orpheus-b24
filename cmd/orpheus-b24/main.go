@@ -19,10 +19,13 @@ import (
 	"github.com/orpheus-agents/orpheus-b24/internal/connector"
 	"github.com/orpheus-agents/orpheus-b24/internal/localize"
 	"github.com/orpheus-agents/orpheus-b24/internal/orpheus"
+	"github.com/orpheus-agents/orpheus-b24/internal/sandbox"
 	"github.com/orpheus-agents/orpheus-b24/migrations"
+	"golang.org/x/sync/errgroup"
 )
 
 func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := run(ctx, os.Args[1:])
 	interrupted := ctx.Err() != nil
@@ -41,9 +44,6 @@ func run(ctx context.Context, args []string) error {
 		}
 		defer db.Close()
 		err = migrations.Run(ctx, db, args[1])
-		if errors.Is(err, migrations.ErrIncompleteBaseline) {
-			return migrations.ErrIncompleteBaseline
-		}
 		if err != nil {
 			return errors.New("migration failed")
 		}
@@ -90,7 +90,7 @@ func run(ctx context.Context, args []string) error {
 	if dir == "" {
 		dir = "workflows"
 	}
-	routes, err := config.Load(dir)
+	groups, err := config.LoadAll(dir)
 	if err != nil {
 		return err
 	}
@@ -109,33 +109,61 @@ func run(ctx context.Context, args []string) error {
 		}
 		return orpheus.ValidateAPIKey(apiKey)
 	}
-	b := routes.Bot
-	bot, err := bitrix24.New(os.Getenv(b.WebhookEnv), os.Getenv(b.TokenEnv), b.ID)
-	if err != nil {
-		return err
-	}
 	core, err := orpheus.New(os.Getenv("ORPHEUS_BASE_URL"), apiKey)
 	if err != nil {
 		return err
 	}
-	if action == "validate" {
-		if _, err := core.CheckWorkflows(ctx, routes); err != nil {
-			return err
-		}
-		return bot.Validate(ctx)
-	}
-	db, err := open(ctx)
+	box, err := sandbox.Open()
 	if err != nil {
 		return err
 	}
-	defer db.Close()
-	instance := connector.New(db, core, bot, routes, messages)
-	instance.RetentionDays = days
+	var db *pgxpool.Pool
+	if action == "serve" {
+		db, err = open(ctx)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		if len(groups) >= int(db.Config().MaxConns) {
+			return errors.New("need one database connection per bot plus one for work")
+		}
+	}
+	portals := bitrix24.Portals{}
+	var bots []*connector.Connector
+	seen := map[string]bool{}
+	for _, routes := range groups {
+		b := routes.Bot
+		bot, err := portals.New(os.Getenv(b.WebhookEnv), os.Getenv(b.TokenEnv), b.ID)
+		if err != nil {
+			return err
+		}
+		bot.BotType = b.Type
+		if seen[bot.Source()] {
+			return errors.New("conflicting bot settings for the same portal and bot ID")
+		}
+		seen[bot.Source()] = true
+		instance := connector.New(db, core, bot, routes, messages)
+		instance.RetentionDays = days
+		instance.Box = box
+		bots = append(bots, instance)
+	}
+	if action == "validate" {
+		return validate(ctx, bots, groups)
+	}
+	for _, bot := range bots {
+		if err := bot.Lock(ctx); err != nil {
+			return err
+		}
+		defer bot.Unlock()
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
-	srv := http.Server{Handler: instance.SystemHandler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second}
+	srv := http.Server{
+		Handler:           connector.SystemHandler(bots),
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second,
+	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -144,14 +172,17 @@ func run(ctx context.Context, args []string) error {
 		}
 	}()
 	defer func() { _ = srv.Close() }()
-	err = instance.Run(child)
+	reload := make(chan os.Signal, 1)
+	signal.Notify(reload, syscall.SIGHUP)
+	defer signal.Stop(reload)
+	err = serve(child, bots, reload, dir)
 	if be, ok := errors.AsType[*bitrix24.Error](err); ok {
 		return be
 	}
-	if err != nil {
-		return fmt.Errorf("check database, bot ownership and connectivity (%T)", err)
+	if err == nil {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("check database, bot ownership and connectivity (%T)", err)
 }
 
 func open(ctx context.Context) (*pgxpool.Pool, error) {
@@ -179,4 +210,87 @@ func retentionDays(raw string) (int, error) {
 		return 0, errors.New("B24_RETENTION_DAYS must be between 0 and 36500")
 	}
 	return days, nil
+}
+
+func validate(ctx context.Context, bots []*connector.Connector, groups []*config.Routes) error {
+	for i, bot := range bots {
+		if _, err := bot.Core.CheckWorkflows(ctx, groups[i]); err != nil {
+			return err
+		}
+		if err := bot.Bot.Validate(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Match by connection settings, independent of workflow filenames.
+func matchRoutes(bots []*connector.Connector, groups []*config.Routes) ([]*config.Routes, error) {
+	changed := errors.New("bot connection changes require restart")
+	if len(groups) != len(bots) {
+		return nil, changed
+	}
+	byBot := make(map[config.Bot]*config.Routes, len(groups))
+	for _, routes := range groups {
+		byBot[routes.Bot] = routes
+	}
+	next := make([]*config.Routes, len(bots))
+	for i, bot := range bots {
+		next[i] = byBot[bot.Routes.Bot]
+		if next[i] == nil {
+			return nil, changed
+		}
+	}
+	return next, nil
+}
+
+func reloadRoutes(ctx context.Context, dir string, bots []*connector.Connector) ([]*config.Routes, error) {
+	groups, err := config.LoadAll(dir)
+	if err != nil {
+		return nil, err
+	}
+	next, err := matchRoutes(bots, groups)
+	if err != nil {
+		return nil, err
+	}
+	validation, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if err := validate(validation, bots, next); err != nil {
+		return nil, err
+	}
+	return next, nil
+}
+
+func serve(ctx context.Context, bots []*connector.Connector, reload <-chan os.Signal, dir string) error {
+	start := (*connector.Connector).Run
+	for {
+		parent, stop := context.WithCancel(ctx)
+		group, running := errgroup.WithContext(parent)
+		for _, bot := range bots {
+			group.Go(func() error { return start(bot, running) })
+		}
+		var next []*config.Routes
+		for next == nil && running.Err() == nil {
+			select {
+			case <-running.Done():
+			case <-reload:
+				var err error
+				next, err = reloadRoutes(running, dir, bots)
+				if err != nil {
+					slog.Warn("workflow reload rejected", "reason", err)
+				}
+			}
+		}
+		stop()
+		if err := group.Wait(); next == nil || !errors.Is(err, context.Canceled) {
+			return err
+		}
+		// All readers of the previous routes have stopped. Keep the clients,
+		// portal limits, database locks and metrics for the process lifetime.
+		for i, bot := range bots {
+			bot.Routes = next[i]
+		}
+		start = (*connector.Connector).RunValidated
+		slog.Info("reloaded workflows", "bots", len(bots))
+	}
 }

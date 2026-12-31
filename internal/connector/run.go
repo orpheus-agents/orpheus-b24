@@ -12,9 +12,43 @@ import (
 	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
 )
 
-func (c *Connector) Run(parent context.Context) error {
-	ctx, cancel := context.WithCancelCause(parent)
-	defer cancel(nil)
+// Lock holds one database session for the bot across workflow reloads.
+func (c *Connector) Lock(ctx context.Context) error {
+	lock, err := c.DB.Acquire(ctx)
+	if err != nil {
+		return errors.New("cannot reserve bot connection")
+	}
+	c.ownership = lock
+	held, err := db.New(lock).TryLockBot(ctx, c.source)
+	if err != nil || !held {
+		c.Unlock()
+		if err != nil {
+			return errors.New("cannot acquire bot lock")
+		}
+		return errors.New("another process owns this bot")
+	}
+	return nil
+}
+
+func (c *Connector) Unlock() {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = c.ownership.Hijack().Close(ctx)
+	c.ownership = nil
+}
+
+func (c *Connector) checkOwnership(ctx context.Context) error {
+	// Cancelling a ping in flight can close a retained connection.
+	probe, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer stop()
+	if c.ownership == nil || c.ownership.Conn().Ping(probe) != nil {
+		return errors.New("lost database ownership")
+	}
+	return nil
+}
+
+// Run retries transient startup failures on the initial configuration.
+func (c *Connector) Run(ctx context.Context) error {
 	for {
 		retry, err := c.Core.CheckWorkflows(ctx, c.Routes)
 		if !retry {
@@ -32,24 +66,17 @@ func (c *Connector) Run(parent context.Context) error {
 	if err := c.waitForBot(ctx, 5*time.Second); err != nil {
 		return err
 	}
-	lock, err := c.DB.Acquire(ctx)
-	if err != nil {
+	return c.RunValidated(ctx)
+}
+
+// RunValidated starts workers after the catalog and bot checks have passed.
+func (c *Connector) RunValidated(parent context.Context) error {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	if err := c.checkOwnership(ctx); err != nil {
 		return err
 	}
-	defer func() {
-		conn := lock.Hijack()
-		closeCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
-		defer stop()
-		_ = conn.Close(closeCtx)
-	}()
-	held, err := db.New(lock).TryLockBot(ctx, c.source)
-	if err != nil {
-		return err
-	}
-	if !held {
-		return errors.New("another process owns this bot")
-	}
-	if err = c.recover(ctx); err != nil {
+	if err := c.recover(ctx); err != nil {
 		return err
 	}
 	var workers sync.WaitGroup
@@ -57,11 +84,8 @@ func (c *Connector) Run(parent context.Context) error {
 	defer func() { c.ready.Store(false); cancel(nil); workers.Wait() }()
 	workers.Go(func() {
 		for pause(ctx, time.Second) {
-			probe, stop := context.WithTimeout(ctx, 2*time.Second)
-			err := lock.Conn().Ping(probe)
-			stop()
-			if err != nil {
-				cancel(errors.New("lost database ownership"))
+			if err := c.checkOwnership(ctx); err != nil {
+				cancel(err)
 				return
 			}
 		}

@@ -1,7 +1,7 @@
--- name: EnqueuePart :one
+-- name: EnqueuePart :exec
 INSERT INTO b24_outbox (source, dialog, generation, kind, body, reply_id, command_id,
-                        requester, previous_seq, turn_no, template_id)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING seq;
+                        requester, delivery_id, turn_no, template_id, agent_message_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12);
 
 -- name: SentMessage :one
 SELECT EXISTS (
@@ -16,7 +16,7 @@ SELECT EXISTS (
 );
 
 -- name: DiscardProgress :execrows
-DELETE FROM b24_outbox
+UPDATE b24_outbox SET status='discarded'
 WHERE source = $1 AND dialog = $2 AND kind = 'progress' AND status = 'queued';
 
 -- name: DiscardQueue :execrows
@@ -29,21 +29,27 @@ SET status = CASE WHEN template_id IS NOT NULL AND attempts < sqlc.arg(max_attem
 WHERE source = sqlc.arg(source) AND status = 'sending';
 
 -- name: NextDelivery :one
+-- All parts of one reply share a delivery ID. Published comments may have
+-- become answer parts out of order, so check for any earlier unsent part.
 SELECT o.seq, o.dialog, o.generation, o.kind, o.body, o.reply_id, o.command_id,
-       o.attempts, o.requester, o.turn_no, COALESCE(o.template_id::text, '')::text AS template_id,
-       (o.previous_seq IS NULL OR EXISTS (
-           SELECT 1 FROM b24_outbox prior WHERE prior.seq = o.previous_seq AND prior.status = 'sent'
-       ))::boolean AS ready
+       o.attempts, o.rejected_attempts, o.requester, o.turn_no, COALESCE(o.template_id::text, '')::text AS template_id,
+       NOT EXISTS (
+           SELECT 1 FROM b24_outbox p
+           WHERE p.delivery_id = o.delivery_id AND p.status <> 'sent'
+             AND COALESCE(p.answer_order,p.seq) < COALESCE(o.answer_order,o.seq)
+       ) AS ready
 FROM b24_outbox o
 WHERE o.source = $1 AND o.status = 'queued' AND o.due <= now()
   AND NOT EXISTS (
       SELECT 1 FROM b24_outbox a WHERE a.source = o.source AND a.dialog = o.dialog
-        AND a.seq < o.seq AND a.status IN ('queued', 'sending')
+        AND COALESCE(a.answer_order,a.seq) < COALESCE(o.answer_order,o.seq)
+        AND a.status IN ('queued', 'sending')
   )
-ORDER BY o.seq LIMIT 1;
+ORDER BY COALESCE(o.answer_order,o.seq) LIMIT 1;
 
 -- name: DeferDelivery :exec
-UPDATE b24_outbox SET due = $2 WHERE seq = $1 AND status = 'queued';
+UPDATE b24_outbox SET due = $2
+WHERE seq = $1 AND status = 'queued';
 
 -- name: ClaimDelivery :execrows
 UPDATE b24_outbox SET status = $2, attempts = attempts + ($2 = 'sending')::int
@@ -51,5 +57,29 @@ WHERE seq = $1 AND status = 'queued';
 
 -- name: FinishDelivery :execrows
 UPDATE b24_outbox SET status = $2, published_id = NULLIF(sqlc.arg(message_id)::bigint, 0),
-    due = $3, reply_id = $4
-WHERE seq = $1;
+    due = $3, reply_id = $4, rejected_attempts = rejected_attempts + sqlc.arg(rejected)::boolean::int
+WHERE seq = $1 AND status = 'sending';
+
+-- name: RequeueRejectedPromotion :exec
+-- The progress attempt was rejected after promotion. Keep the final
+-- answer's position and dependencies but give it a fresh delivery.
+UPDATE b24_outbox SET status='queued', attempts=0, rejected_attempts=0, template_id=$2, due=now()
+WHERE seq=$1 AND status='sending' AND kind='answer';
+
+-- name: ProgressParts :many
+SELECT seq, agent_message_id, body, published_id, attempts FROM b24_outbox
+WHERE source=$1 AND dialog=$2 AND generation=$3 AND turn_no=$4
+  AND kind='progress' AND status <> 'failed' AND agent_message_id = ANY(sqlc.arg(message_ids)::uuid[])
+ORDER BY seq;
+
+-- name: PromotePart :one
+-- Keep seq stable for an in-flight receipt. Allocate the final position
+-- from the same sequence as new parts in this transaction.
+UPDATE b24_outbox SET kind='answer', delivery_id=$2,
+    answer_order=nextval(pg_get_serial_sequence('b24_outbox', 'seq')),
+    status=CASE WHEN status='discarded' THEN 'queued' ELSE status END
+WHERE seq=$1 AND kind='progress'
+RETURNING COALESCE(answer_order,seq)::bigint AS position;
+
+-- name: CurrentDelivery :one
+SELECT kind, status, COALESCE(answer_order,seq)::bigint AS position FROM b24_outbox WHERE seq=$1;

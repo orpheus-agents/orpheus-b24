@@ -32,6 +32,18 @@ type fakeBot struct {
 	sendErr error
 }
 
+func runSingle(ctx context.Context, c *Connector) error {
+	if err := c.Lock(ctx); err != nil {
+		return err
+	}
+	defer c.Unlock()
+	return c.Run(ctx)
+}
+
+func (c *Connector) ingest(ctx context.Context, offset int64, p bitrix24.Page) error {
+	return c.savePage(ctx, offset, p, time.Now())
+}
+
 func (b *fakeBot) Validate(context.Context) error { return nil }
 func (b *fakeBot) Fetch(_ context.Context, offset int64, _ int) (bitrix24.Page, error) {
 	if offset == 0 {
@@ -40,7 +52,9 @@ func (b *fakeBot) Fetch(_ context.Context, offset int64, _ int) (bitrix24.Page, 
 	return bitrix24.Page{NextOffset: offset, Events: []bitrix24.Event{}}, nil
 }
 
-func (b *fakeBot) ReserveSend(bitrix24.Outgoing) time.Time { return time.Time{} }
+func (b *fakeBot) ReserveSend(bitrix24.Outgoing) time.Time {
+	return time.Time{}
+}
 
 func (b *fakeBot) SendReserved(_ context.Context, m bitrix24.Outgoing) (int64, error) {
 	b.sent <- m
@@ -62,6 +76,7 @@ bitrix24:
 allowed_chat_ids: [7]
 allowed_user_ids: [1,2]
 direct_messages: true
+send_commentary_messages: false
 files:
   service: bitrix24
 ---
@@ -72,9 +87,9 @@ func loadRoutes(t *testing.T, replacements ...string) *config.Routes {
 	dir := t.TempDir()
 	wf := strings.NewReplacer(replacements...).Replace(testWorkflow)
 	must(t, os.WriteFile(filepath.Join(dir, "w.md"), []byte(wf), 0600))
-	routes, err := config.Load(dir)
+	groups, err := config.LoadAll(dir)
 	must(t, err)
-	return routes
+	return groups[0]
 }
 
 func testMessages(t *testing.T) *localize.Catalog {
@@ -88,9 +103,9 @@ func testMessages(t *testing.T) *localize.Catalog {
 func TestTextOnlyWorkflow(t *testing.T) {
 	const portal = "test.invalid"
 	w := loadRoutes(t, "files:\n  service: bitrix24\n", "").Chat("chat7")
-	s := state{Dialog: "chat7", Workflow: w.ID, Queue: []request{{Input: bitrix24.Input{ID: 1, Author: 1, Text: "hello"}}}}
+	s := state{Dialog: "chat7", Workflow: w.ID, Queue: []request{single(queuedMessage{Input: bitrix24.Input{ID: 1, Author: 1, Text: "hello"}})}}
 	for _, step := range []string{"session", "run"} {
-		p, notice := s.prepare(w, portal, testMessages(t))
+		p, notice, _ := s.prepare(w, portal, testMessages(t), false)
 		if notice != "" || p == nil {
 			t.Fatalf("%s: text rejected: %s", step, notice)
 		}
@@ -104,8 +119,8 @@ func TestTextOnlyWorkflow(t *testing.T) {
 		}
 		s.Session, s.Version = uuid.New(), p.Version
 	}
-	s.Queue[0].Input.Files = []int64{123}
-	if p, notice := s.prepare(w, portal, testMessages(t)); p != nil || !strings.Contains(notice, "Вложения отключены") {
+	s.Queue[0].Messages[0].Input.Files = []int64{123}
+	if p, notice, _ := s.prepare(w, portal, testMessages(t), false); p != nil || !strings.Contains(notice, "Вложения отключены") {
 		t.Fatal("disabled attachment service accepted a file")
 	}
 }
@@ -193,6 +208,48 @@ func must(t *testing.T, e error) {
 
 const first = "support/chat7"
 
+func TestBotLockExcludesAnotherPoller(t *testing.T) {
+	ctx := t.Context()
+	c, _ := fixture(t, nil)
+	other := New(c.DB, c.Core, &bitrix24.Client{ID: c.BotID, Portal: c.Portal}, c.Routes, c.messages)
+	must(t, c.Lock(ctx))
+	if err := other.Lock(ctx); err == nil {
+		other.Unlock()
+		c.Unlock()
+		t.Fatal("second poller acquired the same bot")
+	}
+	c.Unlock()
+	must(t, other.Lock(ctx))
+	other.Unlock()
+}
+
+func TestStoredQueueAcrossRestart(t *testing.T) {
+	ctx := t.Context()
+	c, _ := fixture(t, nil)
+	must(t, c.ingest(ctx, 0, bitrix24.Page{NextOffset: 3, Events: []bitrix24.Event{
+		event(1, 1, "one"), event(2, 2, "two"),
+	}}))
+	must(t, c.update(ctx, first, func(x *change) error {
+		q := x.s.Queue
+		q[0].Transferred = true
+		q[0].Messages = append(q[0].Messages, q[1].Messages...)
+		x.s.Queue = q[:1]
+		return nil
+	}))
+	must(t, c.recover(ctx))
+	must(t, c.sampleQueue(ctx))
+	expectSample(t, samples(t, c), "pending_inputs", "2")
+	must(t, c.step(ctx, first))
+	must(t, c.update(ctx, first, func(x *change) error {
+		p := x.s.Pending
+		if p == nil || !p.Request.Transferred || len(p.Request.Messages) != 2 ||
+			p.Request.Messages[0].Input.ID != 1 || p.Request.Messages[1].Input.ID != 2 || len(x.s.Queue) != 0 {
+			t.Fatal("lost or split the transferred batch")
+		}
+		return nil
+	}))
+}
+
 func TestRestartAndDelivery(t *testing.T) {
 	sid, rid, mid := uuid.New(), uuid.New(), uuid.New()
 	var count atomic.Int32
@@ -268,13 +325,13 @@ func TestRecoverInterruptedAnswer(t *testing.T) {
 				return x.emit("answer", strings.Repeat("x", 20000)+"tail", 1)
 			}))
 			var id string
-			must(t, c.DB.QueryRow(ctx, "SELECT template_id::text FROM b24_outbox WHERE previous_seq IS NULL").Scan(&id))
+			must(t, c.DB.QueryRow(ctx, "SELECT template_id::text FROM b24_outbox WHERE seq=(SELECT min(seq) FROM b24_outbox)").Scan(&id))
 			parsed, err := uuid.Parse(id)
 			if err != nil || parsed.Version() != 4 || parsed.String() != id {
 				t.Fatal("expected a stored lowercase UUIDv4", id)
 			}
 			if stage == "before-request" {
-				_, err := c.DB.Exec(ctx, "UPDATE b24_outbox SET status='sending',attempts=1 WHERE previous_seq IS NULL")
+				_, err := c.DB.Exec(ctx, "UPDATE b24_outbox SET status='sending',attempts=1 WHERE seq=(SELECT min(seq) FROM b24_outbox)")
 				must(t, err)
 			} else {
 				b.sendErr = bitrix24.ErrUnconfirmed
@@ -286,7 +343,7 @@ func TestRecoverInterruptedAnswer(t *testing.T) {
 				b.sendErr = nil
 				if stage == "after-acceptance" {
 					// The process exited before saving the outcome of the HTTP call.
-					_, err = c.DB.Exec(ctx, "UPDATE b24_outbox SET status='sending' WHERE previous_seq IS NULL")
+					_, err = c.DB.Exec(ctx, "UPDATE b24_outbox SET status='sending' WHERE seq=(SELECT min(seq) FROM b24_outbox)")
 					must(t, err)
 				}
 			}
@@ -527,7 +584,7 @@ func TestServiceLoop(t *testing.T) {
 	defer cancel()
 	ch := make(chan error, 1)
 
-	go func() { ch <- c.Run(ctx) }()
+	go func() { ch <- runSingle(ctx, c) }()
 	select {
 	case <-ctx.Done():
 		t.Fatal("no reply")
@@ -1124,11 +1181,11 @@ func TestLateClarificationsPrecedeAllAnswerParts(t *testing.T) {
 			t.Fatal(s.History)
 		}
 	}
-	for i := range 70 {
+	for i := range 262 {
 		s.remember(record{Turn: int64(i + 2), Role: "previous_request"})
 	}
 	s.remember(record{Turn: 1, Role: "previous_agent_answer", ID: 6})
-	if len(s.History) != 64 || s.History[0].Turn != 8 {
+	if len(s.History) != 256 || s.History[0].Turn != 8 {
 		t.Fatal("late receipt evicted newer context")
 	}
 }
@@ -1198,7 +1255,7 @@ func TestQuotesSurviveSessionRollover(t *testing.T) {
 	must(t, c.recover(ctx))
 	must(t, c.step(ctx, first))
 	must(t, c.update(ctx, first, func(x *change) error {
-		if len(x.s.History) != 0 || x.s.Pending == nil || x.s.Pending.Request.Input.ID != 5 || strings.Contains(string(x.s.Pending.Op.Body), "Quoted message") {
+		if len(x.s.History) != 0 || x.s.Pending == nil || x.s.Pending.Request.Messages[0].Input.ID != 5 || strings.Contains(string(x.s.Pending.Op.Body), "Quoted message") {
 			t.Fatal("quoted context survived /new")
 		}
 		return nil

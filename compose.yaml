@@ -12,7 +12,7 @@ services:
       POSTGRES_USER: bitrix24
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
     volumes:
-      - data:/var/lib/postgresql/data
+      - postgres-data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "bitrix24", "-d", "bitrix24"]
       interval: 3s
@@ -35,6 +35,8 @@ services:
       B24_RETENTION_DAYS: ${B24_RETENTION_DAYS:-30}
       B24_LANGUAGE: ${B24_LANGUAGE-en}
       B24_WEBHOOK_URL: ${B24_WEBHOOK_URL:-}
+      AGENTBOX_API_KEY: ${AGENTBOX_API_KEY:-}
+      AGENTBOX_API_URL: ${AGENTBOX_API_URL:-}
       B24_BOT_TOKEN: ${B24_BOT_TOKEN:-}
       ORPHEUS_BASE_URL: ${ORPHEUS_BASE_URL:-http://app:8000}
       ORPHEUS_API_KEY: ${ORPHEUS_API_KEY:-}
@@ -50,4 +52,4 @@ services:
     restart: unless-stopped
 
 volumes:
-  data:
+  postgres-data:

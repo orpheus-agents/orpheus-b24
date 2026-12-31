@@ -43,3 +43,31 @@ func (c *Catalog) Format(id string, data Data) string {
 }
 
 func (c *Catalog) Text(id string) string { return c.Format(id, Data{}) }
+
+// Use only the validated code. Orpheus error details may contain private data.
+func (c *Catalog) Failure(fallback, code string) string {
+	id := fallback
+	switch code {
+	case "validation_error":
+		id = "invalid_request"
+	case "unknown_profile", "unknown_template", "unknown_service", "service_not_found":
+		id = "missing_setting"
+	case "unauthorized":
+		id = "connector_access"
+	case "authentication_failed", "credentials_unavailable":
+		id = "agent_access"
+	case "context_lost", "sandbox_lost":
+		id = "session_lost"
+	case "sandbox_provision_timeout", "sandbox_resume_timeout":
+		id = "sandbox_timeout"
+	case "environment_unavailable", "hook_environment_unavailable":
+		id = "environment_unavailable"
+	case "hook_timeout":
+		id = "hook_timeout"
+	case "hook_failed", "hook_launch_failed", "hook_result_unavailable":
+		id = "hook_failed"
+	case "harness_failed":
+		id = "agent_failed"
+	}
+	return c.Format(id, Data{Code: code})
+}

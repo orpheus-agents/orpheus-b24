@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
@@ -10,11 +11,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// Each process owns one bot. Keep per-chat identifiers out of metrics.
+// Keep per-chat identifiers out of metrics.
 type metrics struct {
-	handler                                           http.Handler
-	poll, sample, pending, active, cancelling, queued prometheus.Gauge
-	sends, retries, failures, discarded               prometheus.Counter
+	registry                                                  *prometheus.Registry
+	poll, sample, pending, oldest, active, cancelling, queued prometheus.Gauge
+	sends, retries, failures, discarded                       prometheus.Counter
 }
 
 func newMetrics() *metrics {
@@ -30,10 +31,11 @@ func newMetrics() *metrics {
 		return c
 	}
 	return &metrics{
-		handler:    promhttp.HandlerFor(r, promhttp.HandlerOpts{MaxRequestsInFlight: 4}),
+		registry:   r,
 		poll:       gauge("last_poll_timestamp_seconds", "Unix time of the last successfully committed Bitrix24 poll, including empty pages."),
 		sample:     gauge("queue_sample_timestamp_seconds", "Unix time of the last successful queue sample."),
-		pending:    gauge("pending_inputs", "Queued input messages waiting for preparation at the latest sample."),
+		oldest:     gauge("oldest_input_age_seconds", "Age in seconds of the oldest queued message, including deferred batches, at the latest sample. Zero if unavailable."),
+		pending:    gauge("pending_inputs", "Individual queued messages at the latest sample, including each message in a deferred batch."),
 		active:     gauge("active_runs", "Dialogs with an active Orpheus run ID at the latest sample."),
 		cancelling: gauge("pending_cancellations", "Dialogs waiting for cancellation or reconciliation at the latest sample."),
 		queued:     gauge("pending_deliveries", "Outgoing message parts waiting to be sent or retried at the latest sample."),
@@ -53,6 +55,11 @@ func (c *Connector) sampleQueue(ctx context.Context) error {
 	}
 	m := c.metrics
 	m.pending.Set(float64(stats.Pending))
+	age := 0.0
+	if stats.OldestMs > 0 {
+		age = max(0, time.Since(time.UnixMilli(stats.OldestMs)).Seconds())
+	}
+	m.oldest.Set(age)
 	m.active.Set(float64(stats.Active))
 	m.cancelling.Set(float64(stats.Cancelling))
 	m.queued.Set(float64(stats.Queued))
@@ -61,14 +68,24 @@ func (c *Connector) sampleQueue(ctx context.Context) error {
 }
 
 // SystemHandler serves private process information without querying dependencies.
-func (c *Connector) SystemHandler() http.Handler {
+func SystemHandler(bots []*Connector) http.Handler {
+	registry := prometheus.NewRegistry()
+	for i, c := range bots {
+		var collector prometheus.Collector = c.metrics.registry
+		if len(bots) > 1 {
+			collector = prometheus.WrapCollectorWith(prometheus.Labels{"slot": strconv.Itoa(i + 1)}, collector)
+		}
+		registry.MustRegister(collector)
+	}
 	mux := http.NewServeMux()
-	mux.Handle("GET /metrics", c.metrics.handler)
+	mux.Handle("GET /metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{MaxRequestsInFlight: 4}))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		if !c.ready.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+		for _, c := range bots {
+			if !c.ready.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 		}
 		w.WriteHeader(http.StatusOK)
 	})

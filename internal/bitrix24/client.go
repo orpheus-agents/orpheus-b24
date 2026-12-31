@@ -23,29 +23,43 @@ import (
 
 type Client struct {
 	base, token string
+	BotType     string
 	ID          int64
 	Portal      string
 	http        *http.Client
-	mu          sync.Mutex
-	next        time.Time
-	blocked     map[string]time.Time
-	gap         time.Duration
+	*portalLimits
+}
+
+// Portals creates clients on the configuration goroutine. Keep the same
+// registry on reload so validation and live polling use the same quota.
+type Portals map[string]*portalLimits
+
+type portalLimits struct {
+	mu      sync.Mutex
+	next    time.Time
+	gap     time.Duration
+	blocked map[string]time.Time
 }
 
 var webhookPath = regexp.MustCompile("^/rest/[0-9]+/[a-zA-Z0-9_-]+/?$")
 
-func New(webhook, token string, id int64) (*Client, error) {
+func (portals Portals) New(webhook, token string, id int64) (*Client, error) {
 	u, e := url.Parse(webhook)
 	if e != nil || u.Scheme != "https" || config.NormalizeHost(u) != nil || u.User != nil || u.RawQuery != "" || u.RawPath != "" || strings.Contains(u.EscapedPath(), "%") || !webhookPath.MatchString(u.Path) || strings.TrimSpace(token) == "" || id <= 0 || u.ForceQuery || strings.Contains(webhook, "#") {
 		return nil, errors.New("invalid Bitrix24 webhook, token or bot ID")
 	}
+	u.Host = strings.ToLower(u.Host)
+	if portals[u.Host] == nil {
+		portals[u.Host] = &portalLimits{gap: 500 * time.Millisecond, blocked: make(map[string]time.Time)}
+	}
 	return &Client{
-		base:  strings.TrimRight(u.String(), "/") + "/imbot.v2.",
-		token: token, ID: id, Portal: strings.ToLower(u.Host), gap: 500 * time.Millisecond,
-		blocked: make(map[string]time.Time),
-		http:    &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		BotType: "bot", base: strings.TrimRight(u.String(), "/") + "/imbot.v2.",
+		token: token, ID: id, Portal: u.Host, portalLimits: portals[u.Host],
+		http: &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
 }
+
+func (c *Client) Source() string { return fmt.Sprintf("%s/%d", c.Portal, c.ID) }
 
 type Error struct {
 	Code   string
@@ -72,9 +86,13 @@ func (e *Error) queryTimedOut() bool {
 	return e.Status == http.StatusServiceUnavailable && e.Code == "BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION"
 }
 
+func (e *Error) methodLimited() bool {
+	return e.Code == "OPERATION_TIME_LIMIT" || e.Code == "BITRIX_REST_V3_EXCEPTION_RATELIMITEXCEPTION"
+}
+
 // A throttle confirms rejection. Retry-After alone says nothing about delivery.
 func (e *Error) RateLimited() bool {
-	return e.Status == http.StatusTooManyRequests || e.Code == "QUERY_LIMIT_EXCEEDED" || e.Code == "OPERATION_TIME_LIMIT"
+	return e.Status == http.StatusTooManyRequests || e.Code == "QUERY_LIMIT_EXCEEDED" || e.methodLimited()
 }
 
 var safeCode = regexp.MustCompile("^[A-Za-z0-9_]{1,90}$")
@@ -98,7 +116,7 @@ func (c *Client) reserve(method string) time.Time {
 	defer c.mu.Unlock()
 	now := time.Now()
 	next := c.next
-	if until := c.blocked[method]; until.After(next) {
+	if until := c.blocked[c.base+method]; until.After(next) {
 		next = until
 	}
 	if now.Before(next) {
@@ -108,16 +126,25 @@ func (c *Client) reserve(method string) time.Time {
 	return time.Time{}
 }
 
+func waitUntil(ctx context.Context, next time.Time) error {
+	if delay := time.Until(next); delay > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+	return ctx.Err()
+}
+
 func (c *Client) call(ctx context.Context, method string, args map[string]any, dst any) error {
 	for {
 		next := c.reserve(method)
 		if next.IsZero() {
 			return c.do(ctx, method, args, dst)
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Until(next)):
+		if err := waitUntil(ctx, next); err != nil {
+			return err
 		}
 	}
 }
@@ -177,7 +204,7 @@ func (c *Client) do(ctx context.Context, method string, args map[string]any, dst
 		}
 		slowBody := pageTimeout && res.StatusCode == http.StatusServiceUnavailable
 		switch {
-		case e.Code == "OPERATION_TIME_LIMIT":
+		case e.methodLimited():
 			e.Retry = 5 * time.Minute
 		case e.RateLimited():
 			e.Retry = 2 * time.Second
@@ -194,9 +221,9 @@ func (c *Client) do(ctx context.Context, method string, args map[string]any, dst
 		if e.Retry > 0 {
 			c.mu.Lock()
 			until := time.Now().Add(e.Retry)
-			if !e.RateLimited() || e.Code == "OPERATION_TIME_LIMIT" {
-				if until.After(c.blocked[method]) {
-					c.blocked[method] = until
+			if !e.RateLimited() || e.methodLimited() {
+				if key := c.base + method; until.After(c.blocked[key]) {
+					c.blocked[key] = until
 				}
 			} else if until.After(c.next) {
 				c.next = until
@@ -232,8 +259,8 @@ func (c *Client) Validate(ctx context.Context) error {
 	if err := c.call(ctx, "Bot.get", map[string]any{}, &result); err != nil {
 		return err
 	}
-	if result.Bot.ID != c.ID || result.Bot.EventMode != "fetch" || result.Bot.Type != "bot" {
-		return errors.New("expected owned bot with matching ID, type bot and eventMode fetch")
+	if result.Bot.ID != c.ID || result.Bot.EventMode != "fetch" || result.Bot.Type != c.BotType {
+		return errors.New("expected owned bot with matching ID, configured type and eventMode fetch")
 	}
 	return nil
 }
@@ -334,4 +361,52 @@ func (c *Client) SendReserved(ctx context.Context, m Outgoing) (int64, error) {
 		return 0, ErrUnconfirmed
 	}
 	return result.ID, nil
+}
+
+// Download follows only a same-portal HTTPS file URL, with no redirects.
+func (c *Client) Download(ctx context.Context, id, limit int64) ([]byte, error) {
+	if limit <= 0 || limit > 100<<20 || id <= 0 {
+		return nil, ErrUnconfirmed
+	}
+	var file struct{ DownloadURL string }
+	if err := c.call(ctx, "File.download", map[string]any{"fileId": id}, &file); err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(file.DownloadURL)
+	if err != nil || u.Scheme != "https" || u.User != nil || config.NormalizeHost(u) != nil || !strings.EqualFold(u.Host, c.Portal) {
+		return nil, ErrUnconfirmed
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, ErrUnconfirmed
+	}
+	response, err := c.http.Do(req)
+	if err != nil {
+		return nil, ErrUnconfirmed
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK {
+		return nil, ErrUnconfirmed
+	}
+	if response.ContentLength > limit {
+		return nil, &http.MaxBytesError{Limit: limit}
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(nil, response.Body, limit))
+	if size, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return nil, size
+	}
+	if err != nil {
+		return nil, ErrUnconfirmed
+	}
+	return data, nil
+}
+
+// Never delay a reply or polling to send a best-effort indicator.
+func (c *Client) Notify(ctx context.Context, dialog string) {
+	const method = "Chat.InputAction.notify"
+	if !c.reserve(method).IsZero() {
+		return
+	}
+	var result json.RawMessage
+	_ = c.do(ctx, method, map[string]any{"dialogId": dialog, "statusMessageCode": "IMBOT_AGENT_ACTION_GENERATING", "duration": 25}, &result)
 }

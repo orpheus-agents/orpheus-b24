@@ -13,8 +13,7 @@ Blank keys and ASCII control characters, including line breaks, are invalid.
 Use Orpheus 0.28.0 or later. Each workflow needs an active profile, an active
 account and a sandbox template that supports the profile's harness.
 
-The public Go client validates each distinct pair once per pass, up to four pairs at a time. The whole
-pass has a 30-second deadline. Each catalog response is limited to 1 MiB.
+For each bot, the public Go client checks each distinct profile and template pair once per pass, up to four pairs at a time. Each pass has a 30-second deadline. Each catalog response is limited to 1 MiB.
 
 ## Startup
 
@@ -23,8 +22,16 @@ pass has a 30-second deadline. Each catalog response is limited to 1 MiB.
 `validate` checks the Orpheus catalog once and verifies the bot and its polling
 mode. `serve` retries temporary catalog and bot failures every five seconds,
 respecting longer portal cooldowns. Invalid settings stop startup.
-One process holds a PostgreSQL session lock per bot.
-Use a direct connection or session pooling and allow at least two connections.
+
+Use a direct PostgreSQL connection or session pooling. Allow one connection
+per bot plus at least one for normal work. Each bot holds its database
+lock until the process stops.
+
+[Bitrix24 Cloud](https://apidocs.bitrix24.com/settings/performance/limits.html)
+counts requests by portal and source IP. In one process, bots on the same
+portal share a 500 ms gap and pause together after a rate limit, including
+during reload. A method resource limit pauses only that method on the
+affected webhook. Other portals keep their own quota.
 
 ## Health and metrics
 
@@ -33,15 +40,24 @@ Keep the system listener private. `LISTEN_ADDR` defaults to `127.0.0.1:8080`.
 startup and shutdown and 200 after recovery. A process may be ready even
 if the latest poll failed.
 
+Readiness requires every configured bot. SIGHUP reloads workflows for the
+same connections. The connector validates all routes before stopping any
+poller. A failed check leaves the current settings active.
+Wait for delivery and cancellation before removing a bot. A removed bot's
+records stay in the database. A fatal bot error stops the shared process.
+
 `GET /metrics` exports the following Prometheus series with prefix `orpheus_b24_`.
-Timestamps are Unix seconds and start at zero. Counters reset on restart.
+Timestamps are Unix seconds and start at zero. Counters reset on process
+restart. With multiple bots, the numeric `slot` label follows the order
+of the first workflow filenames at startup and stays stable across reloads.
 No scrape queries the database or the portal.
 
 | Metric suffix | Meaning |
 |---|---|
 | `last_poll_timestamp_seconds` | Last successful poll and commit, including empty pages. Failures leave it unchanged. |
 | `queue_sample_timestamp_seconds` | Time of the last successful queue query. Check it before relying on queue gauges. |
-| `pending_inputs` | Messages waiting for preparation. Excludes prepared requests and accepted clarifications. |
+| `pending_inputs` | Individual messages waiting for preparation, including each message in a deferred batch. Excludes discussion, prepared requests and accepted clarifications. |
+| `oldest_input_age_seconds` | Seconds since receipt of the oldest queued message, including messages inside deferred batches. Zero when no timestamp is available. |
 | `active_runs` | Dialogs with a run ID. This can include a run awaiting cancellation. |
 | `pending_cancellations` | Dialogs awaiting cancellation or reconciliation. |
 | `pending_deliveries` | Queued reply parts, including scheduled retries. |
@@ -53,3 +69,23 @@ No scrape queries the database or the portal.
 The process samples queue gauges immediately after recovery and 15 seconds
 after each query, with a four-second timeout. Failed queries retain the
 previous values and timestamp. Delivery counters change at dispatch.
+
+## Run limits and draining
+
+Each workflow reserves up to `max_concurrent_runs` slots (default 10).
+A pending submission, active run or cancellation occupies one slot per dialog.
+Clarifications use the same slot. Set `draining: true` to pause new runs,
+clarifications and submission retries. Polling, cancellations and result
+delivery continue. Change it back to `false` and reload to resume queued work.
+
+## Replies
+
+Goldmark parses Markdown. The connector renders headings, emphasis,
+strikethrough and code as [Bitrix24 BB codes](https://apidocs.bitrix24.ru/api-reference/chat-bots/chat-bots-v2/imbot.v2/messages/message-formatting.html).
+Long answers and unsupported constructs keep their source text.
+Bitrix24 does not support escaping BB codes. The connector replaces the
+opening bracket of command and notification tags with `［` in agent output.
+The activity indicator updates at most once every 20 seconds per run,
+even when the event stream reconnects. After a restart or reload, recovered
+runs wait 20 seconds before the first update. Rate limits can suppress it.
+The process writes JSON logs.

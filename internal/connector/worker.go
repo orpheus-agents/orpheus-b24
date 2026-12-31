@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/orpheus-agents/orpheus-b24/internal/localize"
+	"github.com/orpheus-agents/orpheus-b24/internal/bitrix24"
 	"github.com/orpheus-agents/orpheus-b24/internal/orpheus"
 	"github.com/orpheus-agents/orpheus-b24/internal/store/db"
 	api "github.com/orpheus-agents/orpheus/client"
@@ -19,6 +19,7 @@ import (
 // per dialog. Input (including /new) can still arrive during any HTTP call.
 func (c *Connector) step(ctx context.Context, id string) error {
 	var do func() error
+	var endImport func()
 	err := c.update(ctx, id, func(x *change) error {
 		s := &x.s
 		x.due = nil
@@ -30,9 +31,22 @@ func (c *Connector) step(ctx context.Context, id string) error {
 			do = func() error { return c.cancel(ctx, id, op, requested) }
 		case w == nil || w.ID != s.Workflow:
 			return nil
+		case w.Draining:
+			return nil
 		case s.Pending != nil:
-			s.Pending.Unsent = false
 			p := *s.Pending
+			if p.Import != nil {
+				// Register under the dialog lock so a concurrent reset cannot miss us.
+				work, cancel := context.WithCancel(ctx)
+				c.imports.Store(p.Op.Key, cancel)
+				endImport = func() {
+					c.imports.Delete(p.Op.Key)
+					cancel()
+				}
+				do = func() error { return c.importFiles(work, id, p, time.Duration(w.HookTimeout)*time.Second) }
+				break
+			}
+			s.Pending.Unsent = false
 			do = func() error { return c.submit(ctx, id, p) }
 		case !s.active() && len(s.Follow) > 0:
 			f := s.Follow[0]
@@ -41,6 +55,11 @@ func (c *Connector) step(ctx context.Context, id string) error {
 			}
 			do = func() error { return c.verify(ctx, id, f) }
 		case len(s.Queue) > 0:
+			// A second message inside the window may still be on the portal.
+			if end := s.Queue[0].deadline(w); !end.IsZero() && end.UnixNano() > c.polledThrough.Load() {
+				x.wake(max(time.Until(end), time.Second))
+				return nil
+			}
 			// A replacement session snapshots history once. Wait for the
 			// sender to commit receipts from this conversation first.
 			if !s.active() && !s.reusable(w) && s.Turn > 0 {
@@ -55,9 +74,24 @@ func (c *Connector) step(ctx context.Context, id string) error {
 					return nil
 				}
 			}
-			p, notice := s.prepare(w, c.Portal, c.messages)
-			if notice != "" || p != nil {
-				s.Queue = s.Queue[1:]
+			if !s.active() {
+				// Serialize the count and reservation across dialogs. The committed pending
+				// operation occupies a slot until completion, including uncertain requests.
+				if err := x.tx.LockAdmissions(ctx, c.source+"/"+w.ID); err != nil {
+					return err
+				}
+				n, err := x.tx.OccupiedSlots(ctx, db.OccupiedSlotsParams{Source: c.source, Workflow: w.ID})
+				if err != nil {
+					return err
+				}
+				if n >= int64(w.MaxRuns) {
+					x.wake(time.Second)
+					return nil
+				}
+			}
+			p, notice, take := s.prepare(w, c.Portal, c.messages, c.Box != nil)
+			if take > 0 {
+				s.Queue = s.Queue[take:]
 				x.wake(0)
 				if notice != "" {
 					return x.emit("notice", notice, 0)
@@ -71,6 +105,9 @@ func (c *Connector) step(ctx context.Context, id string) error {
 		}
 		return nil
 	})
+	if endImport != nil {
+		defer endImport()
+	}
 	if err != nil || do == nil {
 		return err
 	}
@@ -109,11 +146,11 @@ func (c *Connector) submit(ctx context.Context, id string, p submission) error {
 		}
 		s.Pending = nil
 		if s.retryAfterRejection(p.Op, e.Code) {
-			s.Queue = slices.Insert(s.Queue, 0, p.Request)
+			s.prepend(p.Request)
 			return nil
 		}
 		slog.Warn("Orpheus rejected request", "code", e.Code, "operation", p.Op.Key)
-		return x.emit("notice", c.messages.Format("rejected", localize.Data{Code: e.Code}), 0)
+		return x.emit("notice", c.messages.Failure("rejected", e.Code), 0)
 	})
 }
 
@@ -225,13 +262,16 @@ func (c *Connector) cancel(ctx context.Context, id string, op orpheus.Operation,
 		}
 		if retained {
 			if run != nil {
-				if run.Status == api.RunStatusFailed || run.Status == api.RunStatusCancelled && run.FinalMessage == nil {
+				if (run.Status == api.RunStatusFailed || run.Status == api.RunStatusCancelled) && run.FinalMessage == nil {
 					return x.complete(*run)
 				}
 				// Keep the confirmed result while the stream recovers earlier
 				// parts. Exclude hook output and unrelated run metadata.
 				s.clearCancel()
 				s.Completion = &api.Run{ID: run.ID, SessionID: run.SessionID, Status: run.Status, StopReason: run.StopReason, Usage: run.Usage}
+				if run.Error != nil {
+					s.Completion.Error = &api.Error{Code: orpheus.SafeCode(run.Error.Code)}
+				}
 				if m := run.FinalMessage; m != nil {
 					s.Completion.FinalMessage = &api.Message{ID: m.ID, Position: m.Position, Text: strings.ReplaceAll(m.Text, "\x00", "�")}
 				}
@@ -309,7 +349,7 @@ func (c *Connector) verify(ctx context.Context, id string, f follow) error {
 			f.receipt(*m)
 		}
 		if f.Delivery == api.MessageDeliveryStatusDelivered {
-			s.rememberRequest(f.Request.Input)
+			s.rememberRequest(f.Request)
 			return nil
 		}
 		if f.Withdrawn || f.ReceiptOnly {
@@ -331,15 +371,38 @@ func (c *Connector) verify(ctx context.Context, id string, f follow) error {
 
 func (x *change) complete(r api.Run) error {
 	s := &x.s
-	text := s.finish(r, x.c.messages)
-	s.Answers = nil
-	x.wake(0)
-	if text == "" {
-		return x.clearProgress()
-	}
+	raw := s.finish(r, x.c.messages)
 	var reply int64
 	if strings.HasPrefix(s.Dialog, "chat") {
 		reply = s.Anchor
 	}
-	return x.emit("answer", text, reply)
+	part := db.EnqueuePartParams{Kind: "answer", ReplyID: reply}
+	if len(s.Answers) > 0 && s.LastProgress != uuid.Nil {
+		if err := x.promote(&part); err != nil {
+			return err
+		}
+	}
+	if part.DeliveryID == uuid.Nil {
+		if err := x.emit("answer", bitrix24.Format(raw), reply); err != nil {
+			return err
+		}
+	} else if notice := limitNotice(r); notice != "" {
+		// Keep the limit notice independent of reused delivery receipts.
+		if err := x.emit("notice", x.c.messages.Text(notice), reply); err != nil {
+			return err
+		}
+	}
+	s.Answers = nil
+	x.wake(0)
+	if err := x.clearProgress(); err != nil {
+		return err
+	}
+	if r.Status == api.RunStatusFailed {
+		code := ""
+		if r.Error != nil {
+			code = orpheus.SafeCode(r.Error.Code)
+		}
+		return x.emit("notice", x.c.messages.Failure("failed", code), reply)
+	}
+	return nil
 }

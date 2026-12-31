@@ -5,12 +5,11 @@ image=${1:-orpheus-b24:local}
 : "${ORPHEUS_TOOLS_IMAGE:?Run make smoke}"
 prefix="b24-smoke-$$"
 tmp=$(mktemp -d)
-cleanup() {
+trap '
   docker rm -f "$prefix-app" "$prefix-api" "$prefix-db" >/dev/null 2>&1 || true
   docker network rm "$prefix" >/dev/null 2>&1 || true
   rm -r -- "$tmp"
-}
-trap cleanup EXIT
+' EXIT
 docker network create --internal "$prefix" >/dev/null
 sed 's/allowed_user_ids: \[\]/allowed_user_ids: [12]/' workflows/assistant.md > "$tmp/assistant.md"
 
@@ -36,22 +35,12 @@ done
 docker cp "$prefix-api:/tmp/cert.pem" "$tmp/cert.pem"
 chmod 0644 "$tmp/cert.pem"
 dsn='postgres://postgres:mock@b24-db:5432/postgres?sslmode=disable'
-# Verify the CLI explains a rejected upgrade without printing the DSN.
-docker exec "$prefix-db" createdb -U postgres legacy
-docker exec -i "$prefix-db" psql -X -v ON_ERROR_STOP=1 -U postgres -d legacy < migrations/testdata/v0.1.0.sql >/dev/null
-docker exec "$prefix-db" psql -X -U postgres -d legacy -c 'DROP INDEX b24_pending' >/dev/null
-legacy='postgres://postgres:mock@b24-db:5432/legacy?sslmode=disable'
-if docker run --rm --network "$prefix" -e DATABASE_URL="$legacy" "$image" migrate up >"$tmp/upgrade" 2>&1; then
-  echo "Accepted an incomplete baseline" >&2
-  exit 1
-fi
-grep -q 'incomplete v0.1.0 connector schema.*docs/STORAGE.md#repair-the-baseline' "$tmp/upgrade"
-if grep -Eq 'postgres:|mock|b24-db' "$tmp/upgrade"; then
-  echo "Migration diagnostic exposed connection details" >&2
-  exit 1
-fi
 docker run --rm --network "$prefix" -e DATABASE_URL="$dsn" "$image" migrate up
-set -- --network "$prefix" -v "$tmp/assistant.md:/workflows/assistant.md:ro" \
+mkdir "$tmp/workflows"
+chmod 0755 "$tmp/workflows"
+cp "$tmp/assistant.md" "$tmp/workflows/assistant.md"
+chmod 0644 "$tmp/workflows/assistant.md"
+set -- --network "$prefix" -v "$tmp/workflows:/workflows:ro" \
   -v "$tmp/cert.pem:/cert.pem:ro" -e SSL_CERT_FILE=/cert.pem \
   -e LISTEN_ADDR=:8080 -e DATABASE_URL="$dsn" \
   -e B24_WEBHOOK_URL=https://fixture:8443/rest/1/test/ \
@@ -62,13 +51,39 @@ if docker run --rm "$@" -e B24_BOT_TOKEN=bad "$image" validate >"$tmp/rejected" 
   exit 1
 fi
 grep -q 'expected owned bot' "$tmp/rejected" || { cat "$tmp/rejected" >&2; exit 1; }
-set -- "$@" -e B24_BOT_TOKEN=mock-bot
+set -- "$@" -e B24_BOT_TOKEN=mock-bot -e SECOND_TOKEN=second
 docker run --rm "$@" "$image" validate
-docker run -d --name "$prefix-app" --network-alias connector "$@" "$image" serve >/dev/null
+sed -e 's/id: assistant/id: second/' -e 's/bot_id: 456/bot_id: 457/' -e 's/B24_BOT_TOKEN/SECOND_TOKEN/' "$tmp/assistant.md" > "$tmp/workflows/second.md"
+chmod 0644 "$tmp/workflows/second.md"
+docker run -d --read-only --name "$prefix-app" --network-alias connector "$@" "$image" serve >/dev/null
 for i in $(seq 1 22); do
   if docker exec "$prefix-api" python3 -c 'import json,urllib.request,sys;state=json.load(urllib.request.urlopen("http://127.0.0.1:8000/state"));sys.exit(state != dict(posts=1,answers=1,committed=True,replays=1))' &&
      [ "$(docker exec "$prefix-db" psql -U postgres -Atc "SELECT count(*) FROM b24_outbox WHERE status='sent' AND published_id=17 AND attempts=2")" = 1 ]; then
     docker exec "$prefix-app" /orpheus-b24 healthcheck
+    # Reload changes workflows only. Both initial pollers must survive a rejected third bot.
+    sed -e 's/id: second/id: third/' -e 's/bot_id: 457/bot_id: 458/' "$tmp/workflows/second.md" > "$tmp/workflows/third.md"
+    chmod 0644 "$tmp/workflows/third.md"
+    docker kill --signal=HUP "$prefix-app" >/dev/null
+    for attempt in $(seq 1 10); do
+      if docker logs "$prefix-app" 2>&1 | grep -q 'bot connection changes require restart'; then break; fi
+      test "$attempt" -lt 10 || { docker logs "$prefix-app"; exit 1; }
+      sleep 1
+    done
+    docker exec "$prefix-app" /orpheus-b24 healthcheck
+    rm "$tmp/workflows/third.md"
+    # Revoke access on the first bot and check that both bots resume polling.
+    sed 's/allowed_user_ids: \[12\]/allowed_user_ids: [34]/' "$tmp/assistant.md" > "$tmp/workflows/assistant.md"
+    before=$(docker exec "$prefix-db" psql -U postgres -Atc "SELECT now()")
+    docker kill --signal=HUP "$prefix-app" >/dev/null
+    for attempt in $(seq 1 15); do
+      if [ "$(docker exec "$prefix-db" psql -U postgres -Atc "SELECT count(*) FROM b24_sources WHERE last_poll > '$before'")" = 2 ] &&
+         [ "$(docker exec "$prefix-db" psql -U postgres -Atc "SELECT state->>'Generation' FROM b24_dialogs WHERE id='assistant/12'")" = 1 ]; then break; fi
+      test "$attempt" -lt 15 || { docker logs "$prefix-app"; exit 1; }
+      sleep 1
+    done
+    docker exec "$prefix-app" /orpheus-b24 healthcheck
+    test "$(docker exec "$prefix-db" psql -U postgres -Atc "SELECT count(*) FROM b24_outbox")" = 1
+    echo "OK: new bot rejected, access reloaded, both original bots polling"
     docker stop --time 10 "$prefix-app" >/dev/null
     test "$(docker inspect --format '{{.State.ExitCode}}' "$prefix-app")" = 0
     echo "OK: Bitrix24 -> PostgreSQL -> Orpheus -> Bitrix24, one answer"

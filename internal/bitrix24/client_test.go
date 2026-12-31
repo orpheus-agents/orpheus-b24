@@ -14,6 +14,10 @@ import (
 	"time"
 )
 
+func newTestClient(webhook, token string, id int64) (*Client, error) {
+	return Portals{}.New(webhook, token, id)
+}
+
 func TestBotAndSending(t *testing.T) {
 	const template = "982330fc-3ab5-4c80-a69b-e495de900a60"
 	var reply string
@@ -36,7 +40,7 @@ func TestBotAndSending(t *testing.T) {
 		_, _ = fmt.Fprint(w, reply)
 	}))
 	defer srv.Close()
-	cl, err := New(srv.URL+"/rest/1/test_webhook/", "private", 42)
+	cl, err := newTestClient(srv.URL+"/rest/1/test_webhook/", "private", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,6 +54,14 @@ func TestBotAndSending(t *testing.T) {
 	reply = `{"result":{"bot":{"id":42,"type":"bot","eventMode":"fetch"}}}`
 	if e := cl.Validate(ctx); e != nil {
 		t.Fatal(e)
+	}
+	reply = `{"result":{"bot":{"id":42,"type":"supervisor","eventMode":"fetch"}}}`
+	if cl.Validate(ctx) == nil {
+		t.Fatal("unconfigured supervisor")
+	}
+	cl.BotType = "supervisor"
+	if err := cl.Validate(ctx); err != nil {
+		t.Fatal(err)
 	}
 	reply = `{"result":{"id":55}}`
 	msg := Outgoing{DialogID: "chat1", ReplyID: 7, Text: "text", TemplateID: template}
@@ -80,7 +92,7 @@ func TestInvalidHTTPSStopsBotChecks(t *testing.T) {
 				srv.StartTLS()
 			}
 			defer srv.Close()
-			c, err := New("https://"+srv.Listener.Addr().String()+"/rest/1/private/", "token", 42)
+			c, err := newTestClient("https://"+srv.Listener.Addr().String()+"/rest/1/private/", "token", 42)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -161,7 +173,7 @@ func TestServiceUnavailableRetryAfter(t *testing.T) {
 				http.Error(w, "maintenance", http.StatusServiceUnavailable)
 			}))
 			defer srv.Close()
-			c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+			c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -189,6 +201,65 @@ func TestServiceUnavailableRetryAfter(t *testing.T) {
 	}
 }
 
+func TestPortalLimits(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "Event.get") {
+			w.Header().Set("Retry-After", "240")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":"BITRIX_REST_V3_EXCEPTION_RATELIMITEXCEPTION"}`)
+			return
+		}
+		w.Header().Set("Retry-After", "90")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if strings.Contains(r.URL.Path, "/first/") {
+			_, _ = io.WriteString(w, `{"error":"OPERATION_TIME_LIMIT"}`)
+		} else {
+			_, _ = io.WriteString(w, `{"error":"QUERY_LIMIT_EXCEEDED"}`)
+		}
+	}))
+	defer srv.Close()
+	portals := Portals{}
+	client := func(host, hook string, id int64) *Client {
+		c, err := portals.New(host+"/rest/1/"+hook+"/", "test", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.http.Transport = srv.Client().Transport
+		return c
+	}
+	a := client(srv.URL, "first", 1)
+	b := client(srv.URL, "second", 2)
+	other := client("https://other.invalid", "first", 3)
+	msg := Outgoing{DialogID: "1", Text: "ready"}
+	a.gap = time.Minute
+	if !a.ReserveSend(msg).IsZero() || time.Until(b.reserve("Event.get")) < 50*time.Second || !other.ReserveSend(msg).IsZero() {
+		t.Fatal("request gap must cover exactly one portal")
+	}
+	a.next, a.gap, other.gap, other.next = time.Time{}, 0, 0, time.Time{}
+	if _, err := b.Fetch(t.Context(), 0, MaxPageSize); err == nil {
+		t.Fatal("expected a REST 3.0 resource limit")
+	}
+	if delay := time.Until(b.reserve("Event.get")); delay < 230*time.Second || delay > 240*time.Second {
+		t.Fatal("ignored REST 3.0 Retry-After", delay)
+	}
+	if !a.reserve("Event.get").IsZero() || !b.ReserveSend(msg).IsZero() {
+		t.Fatal("REST 3.0 resource limit paused another webhook or method")
+	}
+	if _, err := a.SendReserved(t.Context(), msg); err == nil {
+		t.Fatal("expected a method cooldown")
+	}
+	same := client(srv.URL, "first", 4)
+	if time.Until(same.ReserveSend(msg)) < time.Minute || !a.reserve("Event.get").IsZero() || !b.ReserveSend(msg).IsZero() {
+		t.Fatal("method cooldown must cover only the same webhook and method")
+	}
+	if _, err := b.SendReserved(t.Context(), msg); err == nil {
+		t.Fatal("expected a portal cooldown")
+	}
+	if time.Until(a.reserve("Event.get")) < time.Minute || !other.reserve("Event.get").IsZero() {
+		t.Fatal("request cooldown must cover exactly one portal")
+	}
+}
+
 func TestMethodCooldown(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "Event.get") {
@@ -199,7 +270,7 @@ func TestMethodCooldown(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"error":"OPERATION_TIME_LIMIT"}`)
 	}))
 	defer srv.Close()
-	c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+	c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,14 +311,14 @@ func TestFatalBotErrors(t *testing.T) {
 
 func TestInvalidWebhook(t *testing.T) {
 	for _, url := range []string{"http://portal.invalid/rest/1/key", "https://user@a.invalid/rest/1/key", "https://a.invalid/rest/1/key?", "https://a.invalid/rest/1/key#", "https://a.invalid/rest/1/key?test=1", "https://a.invalid/rest/1/%61bc", "https://a.invalid/rest/1/secret/extra"} {
-		if _, err := New(url, "private", 42); err == nil {
+		if _, err := newTestClient(url, "private", 42); err == nil {
 			t.Error("accepted invalid URL")
 		}
 	}
 }
 func TestPortalIdentity(t *testing.T) {
 	for _, host := range []string{"example.org:", "example.org:0", "example.org:65536", "example.org:99999"} {
-		if _, err := New("https://"+host+"/rest/1/test/", "test", 42); err == nil {
+		if _, err := newTestClient("https://"+host+"/rest/1/test/", "test", 42); err == nil {
 			t.Errorf("accepted %q", host)
 		}
 	}
@@ -255,7 +326,7 @@ func TestPortalIdentity(t *testing.T) {
 		"EXAMPLE.org:443": "example.org", "example.org": "example.org", "example.org:00443": "example.org",
 		"example.org:8443": "example.org:8443", "[::1]:443": "[::1]", "[::1]:9443": "[::1]:9443",
 	} {
-		c, err := New("https://"+host+"/rest/1/test/", "test", 42)
+		c, err := newTestClient("https://"+host+"/rest/1/test/", "test", 42)
 		if err != nil || c.Portal != want {
 			t.Errorf("portal %q expected %q, err=%v", host, want, err)
 		}
@@ -275,7 +346,7 @@ func TestFetchAndDecode(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"result":{"events":[{"eventId":33,"type":"ONIMBOTV2COMMANDADD","data":{"bot":{"id":42},"command":{"id":7,"command":"/help"},"user":{"id":11},"chat":{"id":5,"type":"private","dialogId":"11"},"message":{"id":6,"chatId":5,"authorId":11,"text":"/help"}}}],"nextOffset":34,"hasMore":false}}`)
 	}))
 	defer server.Close()
-	c, err := New(server.URL+"/rest/1/demo/", "bot", 42)
+	c, err := newTestClient(server.URL+"/rest/1/demo/", "bot", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +394,7 @@ func TestGroupCommandUsesOrdinaryReply(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"result":{"id":12}}`)
 	}))
 	defer srv.Close()
-	c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+	c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +467,7 @@ func TestSmallerFetchPreservesOffset(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"result":{"events":[{"eventId":41,"type":"ONIMBOTV2JOINCHAT","data":{}}],"nextOffset":42}}`)
 	}))
 	defer srv.Close()
-	c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+	c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -430,7 +501,7 @@ func TestFetchReducesLimitAfterQueryTimeout(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"result":{"events":[{"eventId":41,"type":"ONIMBOTV2JOINCHAT","data":{}}],"nextOffset":42}}`)
 	}))
 	defer srv.Close()
-	c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+	c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,7 +551,7 @@ func TestFetchClientDeadline(t *testing.T) {
 				_, _ = fmt.Fprint(w, `{"result":{"events":[{"eventId":41,"type":"ONIMBOTV2JOINCHAT","data":{}}],"nextOffset":42}}`)
 			}))
 			defer srv.Close()
-			c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+			c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -521,7 +592,7 @@ func TestFetchStopsShrinkingAtOneOrUnrelatedError(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"error":%q}`, tc.code)
 			}))
 			defer srv.Close()
-			c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+			c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -542,7 +613,7 @@ func TestQueryTimeoutCooldownOnlyBlocksPolling(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"error":"BITRIX_REST_V3_EXCEPTION_LIMITER_QUERYTIMELIMITEXCEPTION"}`)
 	}))
 	defer srv.Close()
-	c, err := New(srv.URL+"/rest/1/test/", "test", 42)
+	c, err := newTestClient(srv.URL+"/rest/1/test/", "test", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -594,7 +665,7 @@ func TestBotCheckDistinguishesInvalidBodyFromInterruption(t *testing.T) {
 				_, _ = fmt.Fprint(w, tc.body)
 			}))
 			defer srv.Close()
-			c, err := New(srv.URL+"/rest/1/private/", "private", 42)
+			c, err := newTestClient(srv.URL+"/rest/1/private/", "private", 42)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -610,5 +681,119 @@ func TestBotCheckDistinguishesInvalidBodyFromInterruption(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestOrdinaryTags(t *testing.T) {
+	for _, s := range []string{"https://test/#deep", "[quote][quote]#deep[/quote] #fast[/quote]", "[code] #deep [/code]", "` #deep `", "[see #deep](url)", "text#fast", "\\#fast", "[USER=10]#fast[/USER]"} {
+		if tags := Tags(s); len(tags) > 0 {
+			t.Fatal(s, tags)
+		}
+	}
+	if tags := Tags("x #FAST, #deep."); len(tags) != 2 || tags[0] != "fast" || tags[1] != "deep" {
+		t.Fatal(tags)
+	}
+}
+
+func TestOnlyProseCanRoute(t *testing.T) {
+	const mention = "[USER=42]Bot[/USER]"
+	for _, body := range []string{
+		"~~~go\n#fast " + mention + "\n~~~",
+		"``example ` #fast " + mention + "``",
+		"[see #fast " + mention + "](https://example.org)",
+		"> #fast " + mention,
+		"    #fast " + mention,
+		"[URL=https://example.org]#fast " + mention + "[/URL]",
+	} {
+		if addressed(body, 42) || len(Tags(body)) != 0 {
+			t.Errorf("routed %q", body)
+		}
+	}
+	for _, body := range []string{"#FAST", "x (#fast)", "**#fast**", "[USER=42]Bot[/USER] #fast", "[quote] #other [/quote] #fast", "x\u00a0#fast…"} {
+		if got := Tags(body); len(got) != 1 || got[0] != "fast" {
+			t.Errorf("%q: %v", body, got)
+		}
+	}
+}
+
+func TestOpeningIgnoresMarkdown(t *testing.T) {
+	for _, body := range []string{"    Orpheus do it", "> Orpheus do it", "\nOrpheus do it", "`code` Orpheus", "[quote]Orpheus[/quote]", "[Orpheus](https://example.org)"} {
+		if Opening(body) != "" {
+			t.Errorf("accepted %q", body)
+		}
+	}
+	if got := Opening(" Orpheus, run\nnext"); got != "Orpheus, run" {
+		t.Fatal(got)
+	}
+}
+
+func TestDownloadUsesOnlyThePortal(t *testing.T) {
+	var link string
+	var hits int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "File.download") {
+			_, _ = fmt.Fprintf(w, `{"result":{"downloadUrl":%q}}`, link)
+			return
+		}
+		hits++
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/ok", http.StatusFound)
+			return
+		}
+		if r.URL.Path == "/chunked" {
+			w.(http.Flusher).Flush()
+		}
+		_, _ = io.WriteString(w, "data")
+	}))
+	defer srv.Close()
+	c, err := newTestClient(srv.URL+"/rest/1/test/", "secret", 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.http.Transport = srv.Client().Transport
+	c.gap = 0
+	for _, link = range []string{"http://test.invalid", "https://other.invalid/file", srv.URL + "/redirect"} {
+		if _, err := c.Download(t.Context(), 9, 10); err == nil {
+			t.Fatal(link)
+		}
+	}
+	if hits != 1 {
+		t.Fatal("redirect followed")
+	}
+	for _, link = range []string{srv.URL + "/ok", srv.URL + "/chunked"} {
+		_, err := c.Download(t.Context(), 9, 3)
+		if size, ok := errors.AsType[*http.MaxBytesError](err); !ok || size.Limit != 3 {
+			t.Fatal("missing explicit size rejection", err)
+		}
+	}
+	if data, err := c.Download(t.Context(), 9, 4); err != nil || string(data) != "data" {
+		t.Fatal(err)
+	}
+}
+
+func TestNotify(t *testing.T) {
+	calls := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			DialogID, StatusMessageCode string
+			Duration                    int
+		}
+		if !strings.HasSuffix(r.URL.Path, "Chat.InputAction.notify") || json.NewDecoder(r.Body).Decode(&payload) != nil || payload.DialogID != "chat7" || payload.StatusMessageCode != "IMBOT_AGENT_ACTION_GENERATING" || payload.Duration != 25 {
+			t.Error("wrong indicator")
+		}
+		calls++
+		_, _ = io.WriteString(w, `{"result":{"result":true}}`)
+	}))
+	defer srv.Close()
+	cl, err := newTestClient(srv.URL+"/rest/1/test/", "secret", 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl.http.Transport = srv.Client().Transport
+	cl.gap = time.Minute
+	cl.Notify(t.Context(), "chat7")
+	cl.Notify(t.Context(), "chat7")
+	if calls != 1 {
+		t.Fatal("indicator exceeded rate limit")
 	}
 }

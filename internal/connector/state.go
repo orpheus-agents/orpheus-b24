@@ -17,15 +17,27 @@ import (
 	api "github.com/orpheus-agents/orpheus/client"
 )
 
+type queuedMessage struct {
+	Received int64
+	Context  []record `json:",omitempty"`
+	Input    bitrix24.Input
+}
+
+// A request owns a nonempty, ordered batch. Retry policy applies to the whole batch.
 type request struct {
-	Input       bitrix24.Input
+	Messages    []queuedMessage
+	WaitForEnd  bool
 	Transferred bool
 }
 
 type record struct {
-	Role, Text string
-	ID, Author int64
-	Turn       int64
+	Role, Text  string
+	Name        string  `json:",omitempty"`
+	Sent        int64   `json:",omitempty"`
+	Files       []int64 `json:",omitempty"`
+	ID, Author  int64
+	Turn        int64
+	AnswerOrder int64 `json:",omitempty"`
 }
 
 type answerPart struct {
@@ -70,12 +82,16 @@ func (s *state) answerText(final *api.Message) string {
 }
 
 type submission struct {
-	Op               orpheus.Operation
-	Request          request
-	Version, Profile string
-	MaxTokens        int64
-	Attempts         int
-	Unsent           bool // Only true until the first dispatch transaction commits.
+	ContextTokens  int
+	ContextAuthors []int64           `json:",omitempty"`
+	Import         *sandbox.Manifest `json:",omitempty"`
+	Op             orpheus.Operation
+	Request        request
+	Version        string
+	Target         config.Target
+	MaxTokens      int64
+	Attempts       int
+	Unsent         bool // Only true until the first dispatch transaction commits.
 }
 
 type follow struct {
@@ -107,6 +123,7 @@ func (f *follow) receipt(m api.Message) {
 
 type state struct {
 	Workflow, Dialog  string
+	Choice            config.Target
 	Generation        int64
 	Turn              int64
 	Version           string
@@ -119,12 +136,13 @@ type state struct {
 	LastRun           uuid.UUID
 	LastRunTokens     int64
 	MaxTokens         int64
-	Profile           string
 	LastProgress      uuid.UUID
 	Answers           []answerPart
 	Completion        *api.Run `json:",omitempty"`
 	Anchor            int64
 	History           []record
+	Discussion        []record `json:",omitempty"`
+	budget            int
 	Queue             []request
 	Pending           *submission
 	Follow            []follow
@@ -156,38 +174,31 @@ func (s *state) dropSession() {
 	s.LastRun = uuid.Nil
 	s.LastRunTokens = 0
 	s.MaxTokens = 0
-	s.Profile = ""
 }
 
 func (s *state) remember(rec record) {
-	// Receipts may arrive after a later request. Keep each run's requests
-	// before its answer, preserving the order of confirmations within each.
+	// Receipts may arrive out of order, including progress already published
+	// before the final answer was assembled.
 	i := len(s.History)
 	for i > 0 {
 		prev := s.History[i-1]
-		if prev.Turn < rec.Turn || prev.Turn == rec.Turn && (rec.Role == "previous_agent_answer" || prev.Role == "previous_request") {
+		if prev.Turn < rec.Turn || prev.Turn == rec.Turn && (prev.Role != "previous_agent_answer" ||
+			rec.Role == "previous_agent_answer" && prev.AnswerOrder <= rec.AnswerOrder) {
 			break
 		}
 		i--
 	}
 	s.History = slices.Insert(s.History, i, rec)
-	size := 0
-	for i, v := range slices.Backward(s.History) {
-		size += len(v.Text)
-		if size > 128<<10 || len(s.History)-i > 64 {
-			s.History = s.History[i+1:]
-			break
-		}
-	}
+	s.History = fitContext(s.History, s.budget)
 }
 
 func (s *state) key() string { return s.Workflow + "/" + s.Dialog }
 
 // Keep the original key for stream and history receipts, never for a new POST.
-func (s *state) trackReceipt(p *submission) {
+func (s *state) trackReceipt(p *submission, messageID uuid.UUID) {
 	op := p.Op
 	op.Body = nil
-	s.Follow = append(s.Follow, follow{Op: op, Request: p.Request, ReceiptOnly: true})
+	s.Follow = append(s.Follow, follow{MessageID: messageID, Op: op, Request: p.Request, Version: p.Version})
 }
 
 func (s *state) stop(reset bool) {
@@ -207,7 +218,7 @@ func (s *state) stop(reset bool) {
 		// Keep receipts for history only. A stopped clarification must
 		// never become a new task, even if its POST is still in flight.
 		if p := s.Pending; p != nil && !p.Unsent && p.Op.RunID != uuid.Nil {
-			s.trackReceipt(p)
+			s.trackReceipt(p, uuid.Nil)
 		}
 		for i := range s.Follow {
 			s.Follow[i].Withdrawn = true
@@ -225,44 +236,47 @@ func (s *state) stop(reset bool) {
 		s.Run = uuid.Nil
 		s.Answers = nil
 		s.LastProgress = uuid.Nil
+		s.Choice = config.Target{}
 		s.Generation++
 		s.Anchor = 0
 		s.History = nil
+		s.Discussion = nil
 		s.dropSession()
 		s.Status = ""
 	}
-}
-
-func render(role string, id, author int64, dialog, text, manifest string) string {
-	// The header consists of trusted enums and validated decimal IDs only.
-	h := fmt.Sprintf("---\nrole: %s\nid: %d\ndialog_id: %q\n", role, id, dialog)
-	if author != 0 {
-		h += fmt.Sprintf("sender_id: %d\n", author)
-	}
-	if manifest != "" {
-		h += "file_manifest: " + manifest + "\n"
-	}
-	return h + "---\n" + text
 }
 
 func (s *state) reusable(w *config.Workflow) bool {
 	return s.Session != uuid.Nil && s.Version == w.Version && s.Tokens < w.MaxTokens
 }
 
-// A nonempty notice rejects the input. A nil submission without a notice waits.
-func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalog) (*submission, string) {
-	req := s.Queue[0]
-	m := req.Input
-	if len(m.Files) > 0 && w.BeforeRun == "" {
-		return nil, lang.Text("files_disabled")
+// Return the number of queue entries consumed, including rejected inputs.
+// A batch requeued after a transfer already occupies a single entry.
+func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalog, canImport bool) (*submission, string, int) {
+	req, take := s.batch(w)
+	count := req.fileCount()
+	if count > 0 && w.BeforeRun == "" {
+		return nil, lang.Text("files_disabled"), take
 	}
-	if len(m.Files) > w.Files.MaxCount {
-		return nil, lang.Format("files_limit", localize.Data{Limit: int64(w.Files.MaxCount)})
+	if count > w.Files.MaxCount {
+		return nil, lang.Format("files_limit", localize.Data{Limit: int64(w.Files.MaxCount)}), take
+	}
+	target, problem := s.selectTarget(w, req.Messages[0].Input.Text)
+	if problem != "" {
+		return nil, lang.Text(problem), 1
 	}
 	reusable := s.reusable(w)
 	if s.active() {
-		if !reusable || s.Status != api.RunStatusRunning || s.Stopped || len(m.Files) > 0 {
-			return nil, ""
+		canContinue := reusable && !s.Stopped
+		if !canContinue || s.Status != api.RunStatusRunning || count > 0 && (!canImport || req.WaitForEnd) {
+			if count > 0 && !req.WaitForEnd {
+				// Freeze the batch across reloads. A starting run can still
+				// receive it once the sandbox is ready.
+				starting := s.Status == api.RunStatusAccepted || s.Status == api.RunStatusStarting
+				req.WaitForEnd = !starting || !canContinue || !canImport
+				s.Queue = slices.Replace(s.Queue, 0, take, req)
+			}
+			return nil, "", 0
 		}
 	} else if !reusable {
 		s.dropSession()
@@ -272,18 +286,44 @@ func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalo
 		Namespace:   "bitrix24/" + w.ID,
 		ExternalKey: fmt.Sprintf("%s/%d/%s/%d", portal, w.Bot.ID, s.key(), s.Generation),
 	}
+	p := &submission{Unsent: true, Op: op, Request: req, Version: w.Version, Target: target, MaxTokens: w.MaxTokens, ContextTokens: w.ContextTokens}
+	rows := s.inputRows(w, req)
+	for len(rows) > 0 {
+		messages, manifest := p.renderMessages(w, portal, op.Key.String(), s.Dialog, rows, s.active())
+		if len(messages) == 0 {
+			break
+		}
+		if problem := p.encode(w, messages, manifest); problem != "" {
+			return nil, lang.Text(problem), take
+		}
+		if len(p.Op.Body) <= 1<<20 {
+			return p, "", take
+		}
+		// JSON escaping can exceed the estimate. Retry with only the requests.
+		reduced := slices.DeleteFunc(rows, func(r record) bool { return r.Role != "request" })
+		if len(reduced) == len(rows) {
+			break
+		}
+		rows = reduced
+	}
+	return nil, lang.Text("too_large"), take
+}
+
+func (p *submission) encode(w *config.Workflow, messages []api.TextMessage, manifest sandbox.Manifest) string {
+	op := &p.Op
 	key := op.Key.String()
-	manifest := fileManifest(w, portal, key, m)
-	messages := s.messages(m, key, manifest.Path())
 	var body any
-	if s.active() {
+	if op.RunID != uuid.Nil {
 		body = api.SendMessage{Messages: messages}
+		if len(manifest.Files) > 0 {
+			p.Import = &manifest
+		}
 	} else {
 		var env *map[string]string
 		if w.BeforeRun != "" {
 			data, err := json.Marshal(manifest)
 			if err != nil {
-				return nil, lang.Text("files_failed")
+				return "files_failed"
 			}
 			env = &map[string]string{"B24_INPUT_MANIFEST": string(data)}
 		}
@@ -291,29 +331,29 @@ func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalo
 		if len(manifest.Files) > 0 {
 			services = &[]string{w.Files.Service}
 		}
-		if s.Session != uuid.Nil {
+		if op.SessionID != uuid.Nil {
 			body = api.CreateRun{Messages: messages, InputFingerprint: &key, Env: env, Services: services}
 		} else {
 			body = api.CreateSession{
 				Namespace: &op.Namespace, ExternalKey: &op.ExternalKey, AllowMultipleRuns: new(true),
 				InputFingerprint: &key, Messages: messages, Env: env, Services: services,
-				Configuration: sessionConfig(w),
+				Configuration: sessionConfig(w, p.Target),
 			}
 		}
 	}
 	data, err := json.Marshal(body)
 	if err != nil {
-		return nil, lang.Text("request_failed")
-	}
-	if len(data) > 1<<20 {
-		return nil, lang.Text("too_large")
+		return "request_failed"
 	}
 	op.Body = data
-	return &submission{Unsent: true, Op: op, Request: req, Version: w.Version, Profile: w.Profile, MaxTokens: w.MaxTokens}, ""
+	return ""
 }
 
-func sessionConfig(w *config.Workflow) api.ConfigurationInput {
-	box := api.SandboxInput{Template: w.Template}
+func sessionConfig(w *config.Workflow, target config.Target) api.ConfigurationInput {
+	box := api.SandboxInput{Template: target.Template}
+	if len(w.EnvFrom) > 0 {
+		box.EnvFrom = &w.EnvFrom
+	}
 	if len(w.Services) > 0 {
 		box.Services = &w.Services
 	}
@@ -322,36 +362,11 @@ func sessionConfig(w *config.Workflow) api.ConfigurationInput {
 		hooks = &api.HooksInput{BeforeRun: &w.BeforeRun, TimeoutSeconds: &w.HookTimeout}
 	}
 	return api.ConfigurationInput{
-		Agent:   api.AgentInput{Profile: w.Profile, Instructions: &w.Instructions},
+		Agent:   api.AgentInput{Profile: target.Profile, Instructions: &w.Instructions},
 		Sandbox: box,
 		Hooks:   hooks,
 		Limits:  &api.LimitsInput{RunTimeoutSeconds: &w.Timeout, MaxSessionTokens: &w.MaxTokens},
 	}
-}
-
-func fileManifest(w *config.Workflow, portal, key string, m bitrix24.Input) sandbox.Manifest {
-	if w.BeforeRun == "" {
-		return sandbox.Manifest{}
-	}
-	manifest := sandbox.Manifest{
-		Portal: portal, Bot: w.Bot.ID, Batch: key, MaxFile: w.Files.MaxFile, MaxBatch: w.Files.MaxBatch,
-		Files: make([]sandbox.File, len(m.Files)),
-	}
-	for i, id := range m.Files {
-		manifest.Files[i] = sandbox.File{Message: m.ID, ID: id}
-	}
-	return manifest
-}
-
-func (s *state) messages(m bitrix24.Input, key, ref string) []api.TextMessage {
-	var messages []api.TextMessage
-	if s.Session == uuid.Nil {
-		for _, h := range s.History {
-			messages = append(messages, api.TextMessage{Text: render(h.Role, h.ID, h.Author, s.Dialog, h.Text, "")})
-		}
-	}
-	messages = append(messages, api.TextMessage{ExternalKey: &key, Text: render("request", m.ID, m.Author, m.Dialog, requestText(m), ref)})
-	return messages
 }
 
 func requestText(m bitrix24.Input) string {
@@ -362,16 +377,10 @@ func requestText(m bitrix24.Input) string {
 	return fmt.Sprintf("%s\n\n> Quoted message %d, author %d: %s", m.Text, m.Reply, m.ReplyAuthor, quote)
 }
 
-func (s *state) rememberRequest(m bitrix24.Input) {
-	s.remember(record{"previous_request", requestText(m), m.ID, m.Author, s.Turn})
-}
-
 func (s *state) accept(p *submission, a api.Accepted) {
 	s.Pending = nil
 	if p.Op.RunID != uuid.Nil {
-		op := p.Op
-		op.Body = nil
-		s.Follow = append(s.Follow, follow{MessageID: a.MessageID, Request: p.Request, Op: op, Version: p.Version})
+		s.trackReceipt(p, a.MessageID)
 		return
 	}
 	s.Session = a.SessionID
@@ -380,13 +389,13 @@ func (s *state) accept(p *submission, a api.Accepted) {
 	s.Status = api.RunStatusAccepted
 	s.Stopped = false
 	s.Version = p.Version
-	s.Profile = p.Profile
+	s.Choice = p.Target
 	s.MaxTokens = p.MaxTokens
 	s.RunTokens = 0
 	s.LastProgress = uuid.Nil
 	s.Answers = nil
-	s.Anchor = p.Request.Input.ID
-	s.rememberRequest(p.Request.Input)
+	s.Anchor = p.Request.Messages[0].Input.ID
+	s.rememberRequest(p.Request)
 }
 
 func (s *state) observeRun(r api.Run) {
@@ -400,6 +409,18 @@ func (s *state) account(previous *int64, total int64) {
 		s.Tokens += total - *previous
 		*previous = total
 	}
+}
+
+func limitNotice(r api.Run) string {
+	if r.Status == api.RunStatusCancelled && r.StopReason != nil {
+		switch *r.StopReason {
+		case api.RunTimeout:
+			return "timeout"
+		case api.TokenLimit:
+			return "budget"
+		}
+	}
+	return ""
 }
 
 func (s *state) finish(r api.Run, lang *localize.Catalog) string {
@@ -422,18 +443,13 @@ func (s *state) finish(r api.Run, lang *localize.Catalog) string {
 	if r.Error != nil && (r.Error.Code == "context_lost" || r.Error.Code == "sandbox_lost") || r.StopReason != nil && *r.StopReason == "token_limit" {
 		s.dropSession()
 	}
-	if r.Status == api.RunStatusFailed {
-		return lang.Text("failed")
-	}
 	answer := s.answerText(r.FinalMessage)
+	if r.Status == api.RunStatusFailed {
+		return answer
+	}
 	if r.Status == api.RunStatusCancelled {
-		if r.StopReason != nil {
-			switch *r.StopReason {
-			case api.RunTimeout:
-				return lang.Format("timeout", localize.Data{Answer: answer})
-			case api.TokenLimit:
-				return lang.Format("budget", localize.Data{Answer: answer})
-			}
+		if notice := limitNotice(r); notice != "" {
+			return lang.Format(notice, localize.Data{Answer: answer})
 		}
 		if answer != "" || stopping {
 			return answer
@@ -444,4 +460,32 @@ func (s *state) finish(r api.Run, lang *localize.Catalog) string {
 		return answer
 	}
 	return lang.Text("empty")
+}
+
+func (s *state) selectTarget(w *config.Workflow, text string) (config.Target, string) {
+	base := config.Target{Profile: w.Profile, Template: w.Template}
+	if s.Choice.Profile != "" {
+		if !slices.Contains(w.Targets(), s.Choice) {
+			return config.Target{}, "target_removed"
+		}
+		return s.Choice, ""
+	}
+	if len(w.ProfileByTag) == 0 {
+		return base, ""
+	}
+	var selected config.Target
+	for _, tag := range bitrix24.Tags(text) {
+		target, found := w.ProfileByTag[tag]
+		if !found {
+			continue
+		}
+		if selected.Profile != "" && selected != target {
+			return config.Target{}, "conflicting_tags"
+		}
+		selected = target
+	}
+	if selected.Profile != "" {
+		return selected, ""
+	}
+	return base, ""
 }

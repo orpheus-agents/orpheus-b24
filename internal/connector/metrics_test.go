@@ -16,7 +16,7 @@ import (
 func samples(t *testing.T, c *Connector) string {
 	t.Helper()
 	recorder := httptest.NewRecorder()
-	c.SystemHandler().ServeHTTP(recorder, httptest.NewRequest("GET", "/metrics", nil))
+	SystemHandler([]*Connector{c}).ServeHTTP(recorder, httptest.NewRequest("GET", "/metrics", nil))
 	s := recorder.Body.String()
 	if recorder.Code != 200 || strings.Contains(s, "chat7") || strings.Contains(s, "private details") {
 		t.Fatal("unsafe or unavailable metrics")
@@ -144,7 +144,7 @@ func TestDeliverySamples(t *testing.T) {
 }
 func TestPrivateEndpoints(t *testing.T) {
 	c := &Connector{metrics: newMetrics()}
-	handler := c.SystemHandler()
+	handler := SystemHandler([]*Connector{c})
 	for _, tc := range []struct {
 		path  string
 		ready bool
@@ -157,6 +157,29 @@ func TestPrivateEndpoints(t *testing.T) {
 		handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, tc.path, nil))
 		if res.Code != tc.code {
 			t.Fatal(tc.path, res.Code)
+		}
+	}
+}
+
+func TestMultiBotEndpoints(t *testing.T) {
+	a, b := &Connector{metrics: newMetrics()}, &Connector{metrics: newMetrics()}
+	handler := SystemHandler([]*Connector{a, b})
+	a.ready.Store(true)
+	a.metrics.sends.Inc()
+	for _, tc := range []struct {
+		path string
+		want int
+	}{{"/readyz", 503}, {"/metrics", 200}, {"/readyz", 200}} {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if recorder.Code != tc.want {
+			t.Fatal(recorder.Code)
+		}
+		if tc.path == "/metrics" {
+			if !strings.Contains(recorder.Body.String(), `delivery_attempts_total{slot="1"} 1`) || !strings.Contains(recorder.Body.String(), `delivery_attempts_total{slot="2"} 0`) {
+				t.Fatal("merged counters")
+			}
+			b.ready.Store(true)
 		}
 	}
 }

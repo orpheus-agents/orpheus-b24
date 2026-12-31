@@ -64,38 +64,39 @@ func (c *Client) CheckWorkflows(ctx context.Context, r *config.Routes) (bool, er
 	defer cancel()
 	client := *c.api
 	client.Client = catalogHTTP{client.Client}
-	type pair struct{ profile, template string }
+
 	ids := slices.Sorted(maps.Keys(r.ByID))
-	results := make(map[pair]*error)
+	results := make(map[config.Target]*error)
 	// Each pair takes two HTTP calls. Share identical checks and cap
 	// concurrent lookups across the entire catalog pass.
 	var workers sync.WaitGroup
 	slots := make(chan struct{}, 4)
 	for _, id := range ids {
-		w := r.ByID[id]
-		key := pair{w.Profile, w.Template}
-		if results[key] != nil {
-			continue
-		}
-		var result error
-		results[key] = &result
-		slots <- struct{}{}
-		workers.Go(func() {
-			defer func() { <-slots }()
-			if result = ctx.Err(); result == nil {
-				result = client.ValidateProfileTemplate(ctx, key.profile, key.template)
+		for _, key := range r.ByID[id].Targets() {
+			if results[key] != nil {
+				continue
 			}
-		})
+			var result error
+			results[key] = &result
+			slots <- struct{}{}
+			workers.Go(func() {
+				defer func() { <-slots }()
+				if result = ctx.Err(); result == nil {
+					result = client.ValidateProfileTemplate(ctx, key.Profile, key.Template)
+				}
+			})
+		}
 	}
 	workers.Wait()
 	var failures []error
 	retry := true
 	for _, id := range ids {
-		w := r.ByID[id]
-		if result := *results[pair{w.Profile, w.Template}]; result != nil {
-			err, transient := catalogError(result)
-			retry = retry && transient
-			failures = append(failures, fmt.Errorf("workflow %q (%s, %s): %w", id, w.Profile, w.Template, err))
+		for _, key := range r.ByID[id].Targets() {
+			if result := *results[key]; result != nil {
+				err, transient := catalogError(result)
+				retry = retry && transient
+				failures = append(failures, fmt.Errorf("workflow %q (%s, %s): %w", id, key.Profile, key.Template, err))
+			}
 		}
 	}
 	return retry && len(failures) > 0, errors.Join(failures...)

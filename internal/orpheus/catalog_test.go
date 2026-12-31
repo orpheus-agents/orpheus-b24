@@ -158,3 +158,18 @@ func TestCatalogPassDuration(t *testing.T) {
 		}
 	})
 }
+
+func TestCatalogChecksTags(t *testing.T) {
+	client := mockCore(t, func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("name")
+		if name == "unavailable" {
+			_, _ = io.WriteString(w, `{"items":[],"next_cursor":null,"prev_cursor":null}`)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"items":[{"name":%q,"active":true,"account_active":true,"harness":"codex","harnesses":["codex"]}],"next_cursor":null,"prev_cursor":null}`, name)
+	})
+	routes := &config.Routes{ByID: map[string]*config.Workflow{"a": {Profile: "default", Template: "linux", ProfileByTag: map[string]config.Target{"bad": {Profile: "unavailable", Template: "linux"}}}}}
+	if retry, err := client.CheckWorkflows(t.Context(), routes); retry || err == nil || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatal("unchecked tag", err)
+	}
+}
