@@ -86,5 +86,6 @@ strikethrough and code as [Bitrix24 BB codes](https://apidocs.bitrix24.ru/api-re
 Long answers and unsupported constructs keep their source text.
 The connector neutralizes actionable tags except for a [verified personal mention](WORKFLOWS.md#personal-mentions).
 The activity indicator updates at most once every 20 seconds per run,
-even when the event stream reconnects. Rate limits can suppress it.
+even when the event stream reconnects. After a restart or reload, recovered
+runs wait 20 seconds before the first update. Rate limits can suppress it.
 The process writes JSON logs.

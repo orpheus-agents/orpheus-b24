@@ -58,7 +58,8 @@ func (c *Connector) streams(parent context.Context) error {
 					w = &watch{ctx: stream, stop: stop}
 					active[sub.run] = w
 					if bot, ok := c.Bot.(interface{ Notify(context.Context, string) }); ok {
-						readers.Go(func() { c.indicate(stream, sub, bot.Notify) })
+						recovered := c.recoveredRuns[sub.run]
+						readers.Go(func() { c.indicate(stream, sub, recovered, bot.Notify) })
 					}
 				}
 				if w.reading {
@@ -75,6 +76,7 @@ func (c *Connector) streams(parent context.Context) error {
 					}
 				})
 			}
+			c.recoveredRuns = nil
 			for id, w := range active {
 				if !live[id] {
 					w.stop()
@@ -349,7 +351,12 @@ func (x *change) messageUpdate(m api.Message) error {
 	return nil
 }
 
-func (c *Connector) indicate(ctx context.Context, sub subscription, notify func(context.Context, string)) {
+func (c *Connector) indicate(ctx context.Context, sub subscription, recovered bool, notify func(context.Context, string)) {
+	const interval = 20 * time.Second
+	// The previous worker may have notified just before shutdown.
+	if recovered && !pause(ctx, interval) {
+		return
+	}
 	for ctx.Err() == nil {
 		_, dialog, ok := strings.Cut(sub.dialog, "/")
 		if !ok {
@@ -362,7 +369,7 @@ func (c *Connector) indicate(ctx context.Context, sub subscription, notify func(
 		attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
 		notify(attempt, dialog)
 		cancel()
-		if !pause(ctx, 20*time.Second) {
+		if !pause(ctx, interval) {
 			return
 		}
 	}

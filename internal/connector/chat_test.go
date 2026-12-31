@@ -1433,17 +1433,17 @@ type notifyingBot struct {
 
 func (b *notifyingBot) Notify(_ context.Context, _ string) { b.calls.Add(1) }
 
-func TestIndicatorSurvivesStreamReconnect(t *testing.T) {
+func TestIndicatorSurvivesStreamReconnectAndReload(t *testing.T) {
 	sid, rid := uuid.New(), uuid.New()
 	var streams atomic.Int32
-	reconnected := make(chan struct{})
+	connected := make(chan struct{}, 2)
 	c, b := fixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/events/stream") {
 			if streams.Add(1) == 1 {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			close(reconnected)
+			connected <- struct{}{}
 			<-r.Context().Done()
 			return
 		}
@@ -1452,23 +1452,31 @@ func TestIndicatorSurvivesStreamReconnect(t *testing.T) {
 	bot := &notifyingBot{fakeBot: b}
 	c.Bot = bot
 	runningTask(t, c, sid, rid)
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- c.streams(ctx) }()
-	select {
-	case <-reconnected:
-	case <-ctx.Done():
-		t.Fatal("no reconnect")
+	watch := func(c *Connector) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- c.streams(ctx) }()
+		select {
+		case <-connected:
+		case <-ctx.Done():
+			t.Fatal("no stream connection")
+		}
+		select {
+		case <-done:
+			t.Fatal("reader exited before cancellation")
+		case <-time.After(100 * time.Millisecond):
+		}
+		cancel()
+		<-done
+		if n := bot.calls.Load(); n != 1 {
+			t.Fatalf("got %d notifications for one run within 20 seconds", n)
+		}
 	}
-	select {
-	case <-done:
-		t.Fatal("reader exited before cancellation")
-	case <-time.After(100 * time.Millisecond):
-	}
-	cancel()
-	<-done
-	if n := bot.calls.Load(); n != 1 {
-		t.Fatalf("got %d notifications for one run within 20 seconds", n)
-	}
+	watch(c)
+	reloaded := New(c.DB, c.Core, &bitrix24.Client{ID: 42, Portal: "test.invalid"}, loadRoutes(t), c.messages)
+	reloaded.Bot = bot
+	must(t, reloaded.recover(t.Context()))
+	watch(reloaded)
 }

@@ -34,7 +34,8 @@ type Connector struct {
 	Download      sandbox.Download
 	imports       sync.Map // operation UUID to context.CancelFunc
 	ready         atomic.Bool
-	polledThrough atomic.Int64 // Inclusive event time covered by committed pages, in Unix nanoseconds.
+	recoveredRuns map[uuid.UUID]bool // Consumed by the first stream scan after recovery.
+	polledThrough atomic.Int64       // Inclusive event time covered by committed pages, in Unix nanoseconds.
 	metrics       *metrics
 	DB            *pgxpool.Pool
 	ownership     *pgxpool.Conn
@@ -375,6 +376,7 @@ func (c *Connector) recover(ctx context.Context) error {
 	if count > 0 {
 		slog.Warn("interrupted publications", "count", count)
 	}
+	c.recoveredRuns = make(map[uuid.UUID]bool)
 	after := ""
 	for {
 		ids, err := q.ListDialogs(ctx, db.ListDialogsParams{Source: c.source, ID: after})
@@ -417,6 +419,9 @@ func (c *Connector) recover(ctx context.Context) error {
 					}
 				}
 				s.recheckAccess(w, revoked, excluded)
+				if s.active() {
+					c.recoveredRuns[s.Run] = true
+				}
 				if s.hasWork() || len(s.Follow) > 0 {
 					x.wakeForWork()
 				}

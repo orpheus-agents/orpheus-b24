@@ -269,7 +269,12 @@ func (s *state) prepare(w *config.Workflow, portal string, lang *localize.Catalo
 	}
 	reusable := s.reusable(w)
 	if s.active() {
-		if !reusable || s.Status != api.RunStatusRunning || s.Stopped || count > 0 && (!canImport || req.WaitForEnd) {
+		if count > 0 && !canImport && !req.WaitForEnd {
+			// Persist this batch before a reload can change the grouping window.
+			req.WaitForEnd = true
+			s.Queue = slices.Replace(s.Queue, 0, take, req)
+		}
+		if !reusable || s.Status != api.RunStatusRunning || s.Stopped || count > 0 && req.WaitForEnd {
 			return nil, "", 0
 		}
 	} else if !reusable {
